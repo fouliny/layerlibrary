@@ -6,3 +6,6 @@ releases/
 mimetype
 # 旧测试记录
 TESTING.md
+# 临时调试脚本目录（用完即删，不入仓库、不参与打包）
+temp/
+_tmp_*

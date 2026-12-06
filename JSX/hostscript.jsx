@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.2.9";
+var PSL_SCRIPT_VERSION = "32.3.4";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -922,6 +922,76 @@ function _pslFindThumb(folderFs, base) {
     return fallback;
 }
 
+// ------------------------------------------------------------
+// 目录配对索引（32.3.0 性能修复）
+// 旧实现的问题：_pslIsThumbOfPsd 的规则 B 会对**每一个 png** 调一次
+// Folder.getFiles() 做全目录枚举，_pslFindThumb 对每个 psd 又枚举一次，
+// 一个 320 文件的分类 = 数十万次目录项访问，扫描直接卡死。
+// 现在每个目录只枚举一次，建好索引后所有配对都是 O(1) 查表。
+// ------------------------------------------------------------
+function _pslBuildPairIdx(files) {
+    var idx = { psdStems: {}, psdPrefix: {}, thumbPrefix: {}, nameSet: {} };
+    for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        if (f instanceof Folder) continue;
+        var nm = f.name;
+        try { nm = decodeURI(nm); } catch (eBI) {}
+        var low = nm.toLowerCase();
+        idx.nameSet[low] = 1;
+        if (low.lastIndexOf(".psd") === low.length - 4) {
+            var stem = nm.substring(0, nm.length - 4);
+            idx.psdStems[stem.toLowerCase()] = 1;
+            var m = /^(.+)_(\d+)$/.exec(stem);
+            if (m) {
+                var k = m[1].toLowerCase();
+                if (!idx.psdPrefix[k]) idx.psdPrefix[k] = {};
+                idx.psdPrefix[k][m[2]] = 1;
+            }
+        } else if (low.lastIndexOf(".png") === low.length - 4) {
+            var mp = /^(.+)_t_(\d+)$/.exec(nm.substring(0, nm.length - 4));
+            if (mp) {
+                var kp = (mp[1] + "_t_").toLowerCase();
+                if (!idx.thumbPrefix[kp]) idx.thumbPrefix[kp] = {};
+                idx.thumbPrefix[kp][mp[2]] = nm;
+            }
+        }
+    }
+    return idx;
+}
+
+function _pslHasKey(o) {
+    for (var k in o) { if (o.hasOwnProperty(k)) return true; }
+    return false;
+}
+
+// 判断 png 是否是某个 psd 的配套缩略图（规则 A / 规则 B，用索引查表）
+function _pslIsThumbOfPsdIdx(idx, pngName) {
+    if (!idx) return false;
+    var low = pngName.toLowerCase();
+    if (low.lastIndexOf(".png") !== low.length - 4) return false;
+    var stem = pngName.substring(0, pngName.length - 4);
+    if (/_t$/.test(stem)) {
+        return !!idx.psdStems[stem.substring(0, stem.length - 2).toLowerCase()];
+    }
+    var m = /^(.+)_t_(\d+)$/.exec(stem);
+    if (m) return _pslHasKey(idx.psdPrefix[m[1].toLowerCase()] || {});
+    return false;
+}
+
+// 给 psd 找配套缩略图，返回文件名（不带路径，找不到返回 ""）
+function _pslFindThumbIdx(idx, base) {
+    if (!idx) return "";
+    var a = (base + "_t.png").toLowerCase();
+    if (idx.nameSet[a]) return base + "_t.png";
+    var m = /^(.+)_(\d+)$/.exec(base);
+    if (!m) return "";
+    var map = idx.thumbPrefix[(m[1] + "_t_").toLowerCase()];
+    if (!map) return "";
+    if (map[m[2]]) return map[m[2]];          // 时间戳一致：最准
+    for (var k in map) { if (map.hasOwnProperty(k)) return map[k]; }   // 任意同前缀
+    return "";
+}
+
 // 判断文件名是否是可入库的素材（psd 或常见图片格式）
 // ⚠ 不能只扫 psd：用户换到其它素材库后，png/jpg 等图片素材也必须能显示
 function _pslIsAssetName(low) {
@@ -961,6 +1031,7 @@ function _pslScanCatImpl(catFolder, catName, lastIdx, isTrashScan, rootPath) {
     var newIdx = {};
     if (!catFolder || !catFolder.exists) return { added: outAdded, modified: outMod, deleted: [], newIdx: newIdx };
     var files = catFolder.getFiles();
+    var pairIdx = _pslBuildPairIdx(files);   // 目录只枚举一次，下面全部查表
     for (var j = 0; j < files.length; j++) {
         var f = files[j];
         if (f instanceof Folder) continue;
@@ -968,15 +1039,15 @@ function _pslScanCatImpl(catFolder, catName, lastIdx, isTrashScan, rootPath) {
         try { nm = decodeURI(nm); } catch (eD2) {}
         var low = nm.toLowerCase();
         if (!_pslIsAssetName(low)) continue;
-        if (_pslIsThumbOfPsd(catFolder.fsName, nm)) continue;   // psd 配套缩略图不是素材
+        if (_pslIsThumbOfPsdIdx(pairIdx, nm)) continue;   // psd 配套缩略图不是素材
         var isPsd = (low.lastIndexOf(".psd") === low.length - 4);
         var dot0 = nm.lastIndexOf(".");
         var base0 = dot0 > 0 ? nm.substring(0, dot0) : nm;
         // 缩略图：psd 找配套缩略图（两种命名，没有也照常入库，面板用占位图）；图片素材直接用自己当预览
         var thumbNorm = "";
         if (isPsd) {
-            var thumbFile = _pslFindThumb(catFolder.fsName, base0);
-            if (thumbFile) thumbNorm = _pslNorm(thumbFile.fsName);
+            var thumbName = _pslFindThumbIdx(pairIdx, base0);
+            if (thumbName) thumbNorm = _pslNorm(catFolder.fsName + "/" + thumbName);
         } else {
             thumbNorm = _pslNorm(f.fsName);
         }
@@ -1193,6 +1264,7 @@ function PSL_ListCatAssets(root, catName) {
         var fold = new Folder(r.fsName + "/" + catName);
         if (!fold.exists) return "OK:";
         var files = fold.getFiles();
+        var pairIdx = _pslBuildPairIdx(files);   // 同 _pslScanCatImpl：只枚举一次
         var out = [];
         for (var i = 0; i < files.length; i++) {
             var f = files[i];
@@ -1201,14 +1273,14 @@ function PSL_ListCatAssets(root, catName) {
             try { nm = decodeURI(nm); } catch (eDL) {}
             var low = nm.toLowerCase();
             if (!_pslIsAssetName(low)) continue;
-            if (_pslIsThumbOfPsd(fold.fsName, nm)) continue;   // psd 配套缩略图不是素材
+            if (_pslIsThumbOfPsdIdx(pairIdx, nm)) continue;   // psd 配套缩略图不是素材
             var isPsd = (low.lastIndexOf(".psd") === low.length - 4);
             var dot0 = nm.lastIndexOf(".");
             var base0 = dot0 > 0 ? nm.substring(0, dot0) : nm;
             var thumbNorm = "";
             if (isPsd) {
-                var thumbFile = _pslFindThumb(fold.fsName, base0);
-                if (thumbFile) thumbNorm = _pslNorm(thumbFile.fsName);
+                var thumbName2 = _pslFindThumbIdx(pairIdx, base0);
+                if (thumbName2) thumbNorm = _pslNorm(fold.fsName + "/" + thumbName2);
             } else {
                 thumbNorm = _pslNorm(f.fsName);
             }
@@ -1237,6 +1309,7 @@ function PSL_ScanStep(budget) {
             var c = S.cats[S.ci];
             if (!S.files) {
                 S.files = c.folder.exists ? c.folder.getFiles() : [];
+                S.pairIdx = _pslBuildPairIdx(S.files);   // 每个分类建一次索引
                 S.fi = 0;
             }
             if (S.fi >= S.files.length) { S.ci++; S.files = null; continue; }
@@ -1247,15 +1320,15 @@ function PSL_ScanStep(budget) {
             try { nm = decodeURI(nm); } catch (eD2) {}
             var low = nm.toLowerCase();
             if (!_pslIsAssetName(low)) continue;
-            if (_pslIsThumbOfPsd(c.folder.fsName, nm)) continue;   // psd 配套缩略图不是素材
+            if (_pslIsThumbOfPsdIdx(S.pairIdx, nm)) continue;   // psd 配套缩略图不是素材
             var isPsd = (low.lastIndexOf(".psd") === low.length - 4);
             var dot0 = nm.lastIndexOf(".");
             var base0 = dot0 > 0 ? nm.substring(0, dot0) : nm;
             // 缩略图：psd 找配套缩略图（两种命名，没有也照常入库）；图片素材用自己当预览
             var thumbNorm = "";
             if (isPsd) {
-                var thumbFile = _pslFindThumb(c.folder.fsName, base0);
-                if (thumbFile) thumbNorm = _pslNorm(thumbFile.fsName);
+                var thumbName3 = _pslFindThumbIdx(S.pairIdx, base0);
+                if (thumbName3) thumbNorm = _pslNorm(c.folder.fsName + "/" + thumbName3);
             } else {
                 thumbNorm = _pslNorm(f.fsName);
             }
@@ -1284,7 +1357,15 @@ function PSL_ScanStep(budget) {
             return "OK:" + outA.join("|") + "||" + outM.join("|") + "||" + outD.join("|") + "||DONE";
         }
         // 分片进度汇报（面板重建索引时轮询展示：已扫分类/总分类）
-        try { _pslWriteSyncProg("STEP:SCAN|" + S.ci + "|" + S.cats.length); } catch (eP) {}
+        // 32.3.0：原来每个分片都写一次临时文件（一轮同步 45 次纯磁盘 IO），
+        //          改为最多每 500ms 写一次，进度条照样能看，IO 降一个数量级
+        try {
+            var nowP = new Date().getTime();
+            if (!S.tProg || nowP - S.tProg > 500) {
+                S.tProg = nowP;
+                _pslWriteSyncProg("STEP:SCAN|" + S.ci + "|" + S.cats.length);
+            }
+        } catch (eP) {}
         return "OK:" + outA.join("|") + "||" + outM.join("|") + "||" + outD.join("|") + "||MORE";
     } catch (e) {
         _PSL_Scan = null;
@@ -1848,6 +1929,249 @@ function PSL_InsertLayer(p) {
         // 出错时兜底关闭临时打开的 PSD，避免残留文档堆在 PS 里
         try { if (srcDoc !== null) srcDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e7) {}
         try { if (savedUnits !== null) app.preferences.rulerUnits = savedUnits; } catch (e8) {}
+        try { if (prevDlg !== null) app.displayDialogs = prevDlg; } catch (e6) {}
+    }
+}
+
+// ------------------------------------------------------------
+// 插入到人物后方（一键：插入 → 隐藏 → 选择主体 → 反选 → 蒙版 → 显示）
+// 依赖 PS 的「选择主体」动作 autoCutout，需 CC 2018 (19.0) 及以上
+// 全流程写日志：临时目录/_mumu_behind.log（排查用，覆盖写）
+// ------------------------------------------------------------
+function _pslHasSelection(doc) {
+    try {
+        var b = doc.selection.bounds;   // 无选区时这里会抛错
+        return !!(b && b.length === 4);
+    } catch (e) { return false; }
+}
+
+var _pslBehindLog = "";
+function _pslBLog(msg, reset) {
+    try {
+        var f = new File(Folder.temp.fsName + "/_mumu_behind.log");
+        f.encoding = "UTF8";
+        f.open(reset ? "w" : "a");
+        f.writeln((new Date()).getTime() + "  " + msg);
+        f.close();
+    } catch (eL) {}
+    _pslBehindLog += msg + " | ";
+}
+
+function PSL_InsertBehindSubject(p) {
+    var prevDlg = null, doc = null, layer = null, hidden = false, step = 0;
+    try {
+        _pslBLog("=== 开始 ===", true);
+        _pslBLog("hostscript=" + PSL_SCRIPT_VERSION + "  PS=" + app.version);
+        _pslBLog("参数=" + p);
+
+        step = 1;
+        var verMajor = parseInt(String(app.version).split(".")[0], 10);
+        if (isNaN(verMajor) || verMajor < 19) {
+            _pslBLog("STEP1 版本过低 " + app.version);
+            return "ERR:Photoshop 版本过低（当前 " + app.version + "），需要 CC 2018 (19.0) 及以上才能使用「选择主体」";
+        }
+        if (app.documents.length === 0) return "ERR:请先在 Photoshop 中打开一个文档";
+
+        prevDlg = app.displayDialogs;
+        app.displayDialogs = DialogModes.NO;
+
+        // 1. 正常插入素材（沿用统一的插入逻辑，图层结构/居中完全一致）
+        step = 2;
+        var r = PSL_InsertLayer(p);
+        _pslBLog("STEP2 InsertLayer 返回=" + r);
+        if (r !== "OK") return r;
+
+        doc = app.activeDocument;
+        app.activeDocument = doc;
+        layer = doc.activeLayer;
+        _pslBLog("STEP2 文档=" + doc.name + " 活动层=" + layer.name +
+                 " 是否组=" + (layer.typename === "LayerSet"));
+        if (!layer) return "ERR:插入后拿不到图层";
+
+        // 2. 先清掉可能存在的旧选区，再隐藏素材：让「选择主体」只针对底图
+        step = 3;
+        try { if (_pslHasSelection(doc)) doc.selection.deselect(); } catch (eDs1) {}
+        // 记下素材层在顶层数组里的位置（隐藏后数组顺序不变，但先取更稳）
+        var tops = doc.layers, myIdx = -1;
+        try {
+            for (var i0 = 0; i0 < tops.length; i0++) { if (tops[i0] === layer) { myIdx = i0; break; } }
+        } catch (eTops) {}
+        layer.visible = false;
+        hidden = true;
+        _pslBLog("STEP3 素材已隐藏 顶层位置=" + myIdx + "/" + (tops ? tops.length : "?"));
+
+        // 3. ⚠ 关键：隐藏素材后必须把活动图层切到下面的底图。
+        //    「选择主体」对隐藏图层不可用（菜单会变灰，报"命令当前不可用"），
+        //    而插入后活动图层恰好就是刚隐藏的素材层 —— 这是点了没反应的根本原因。
+        step = 4;
+        var baseLyr = null, baseNote = "";
+        try {
+            // 「选择主体」针对文档最底层那个默认带锁的背景层（不是素材层）
+            var _deepest = function (cont) {
+                var arr = cont.layers;
+                for (var i = arr.length - 1; i >= 0; i--) {
+                    var L = arr[i];
+                    if (!L.visible) continue;
+                    if (L.typename === "LayerSet") {
+                        var inner = _deepest(L);
+                        if (inner) return inner;
+                        continue;
+                    }
+                    return L;
+                }
+                return null;
+            };
+            baseLyr = _deepest(doc);
+            if (baseLyr) {
+                baseNote = "最底层" + (baseLyr.isBackgroundLayer ? "(背景)" : "");
+                doc.activeLayer = baseLyr;
+            } else {
+                // 兜底：从上往下第一个可见、非组的图层
+                for (var i3 = 0; i3 < tops.length; i3++) {
+                    var L3 = tops[i3];
+                    if (!L3.visible || L3.typename === "LayerSet") continue;
+                    baseLyr = L3; baseNote = "可见兜底"; break;
+                }
+                if (baseLyr) doc.activeLayer = baseLyr;
+            }
+        } catch (eBase) {
+            _pslBLog("STEP4 切底图失败=" + eBase.message);
+        }
+        _pslBLog("STEP4 底图活动层=" + (baseLyr ? baseLyr.name + " " + baseNote : "未找到"));
+
+        // 4. 选择主体：按 PS 录制动作的形式调用（三种写法依次兜底）
+        step = 5;
+        var cutTried = "";
+        for (var vi = 0; vi < 3; vi++) {
+            if (_pslHasSelection(doc)) break;
+            try {
+                if (vi === 0) {
+                    // 写法一（PS 自身录制出来的形态）：把 autoCutout 对象设置到选区
+                    var ds0 = new ActionDescriptor();
+                    var rf0 = new ActionReference();
+                    rf0.putProperty(charIDToTypeID("Chnl"), charIDToTypeID("fsel"));
+                    ds0.putReference(charIDToTypeID("null"), rf0);
+                    var dIn0 = new ActionDescriptor();
+                    dIn0.putBoolean(charIDToTypeID("SmpI"), true);
+                    ds0.putObject(charIDToTypeID("T   "), stringIDToTypeID("autoCutout"), dIn0);
+                    executeAction(charIDToTypeID("setd"), ds0, DialogModes.NO);
+                } else if (vi === 1) {
+                    // 写法二：直接执行 autoCutout + 采样全部图层
+                    var ds1 = new ActionDescriptor();
+                    ds1.putBoolean(charIDToTypeID("SmpI"), true);
+                    try { ds1.putBoolean(stringIDToTypeID("sampleAllLayers"), true); } catch (eSm1) {}
+                    executeAction(stringIDToTypeID("autoCutout"), ds1, DialogModes.NO);
+                } else {
+                    // 写法三：带目标图层引用
+                    var ds2 = new ActionDescriptor();
+                    var rf2 = new ActionReference();
+                    rf2.putEnumerated(charIDToTypeID("Lyr "), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+                    ds2.putReference(charIDToTypeID("null"), rf2);
+                    ds2.putBoolean(charIDToTypeID("SmpI"), true);
+                    executeAction(stringIDToTypeID("autoCutout"), ds2, DialogModes.NO);
+                }
+                cutTried += "v" + (vi + 1) + ":成功; ";
+            } catch (eCut) {
+                cutTried += "v" + (vi + 1) + ":失败(" + String(eCut.message || eCut) + "); ";
+            }
+        }
+        var hasSel = _pslHasSelection(doc);
+        _pslBLog("STEP5 选择主体 " + cutTried + " 有选区=" + hasSel);
+        if (!hasSel) {
+            layer.visible = true; hidden = false;
+            try { doc.selection.deselect(); } catch (eDs0) {}
+            return "ERR:没能识别到主体或此版本不支持「选择主体」（" + cutTried +
+                   "），需要 CC 2018 及以上；也可能是底图主体不够清晰";
+        }
+
+        // 5. 反选：从"人物"变成"人物以外的区域"
+        step = 6;
+        doc.selection.invert();
+        _pslBLog("STEP6 已反选");
+
+        // 6. 给素材图层（组也行）加图层蒙版：蒙版用反选区域 → 人物身上被遮住 = 素材位于人物后方
+        step = 7;
+        try { doc.activeLayer = layer; } catch (eAct) { _pslBLog("STEP7 设活动层失败=" + eAct.message); }
+        var mkErr = "";
+        var _addMask = function (form) {
+            if (form === 1) {
+                // 录制动作形态：putClass("Nw  ", "Chnl")
+                var m1 = new ActionDescriptor();
+                m1.putClass(charIDToTypeID("Nw  "), charIDToTypeID("Chnl"));
+                var a1 = new ActionReference();
+                a1.putEnumerated(charIDToTypeID("Chnl"), charIDToTypeID("Chnl"), charIDToTypeID("Msk "));
+                m1.putReference(charIDToTypeID("At  "), a1);
+                m1.putEnumerated(charIDToTypeID("Usng"), charIDToTypeID("UsrM"), charIDToTypeID("RvlS"));
+                executeAction(charIDToTypeID("Mk  "), m1, DialogModes.NO);
+            } else {
+                // 引用形态
+                var m2 = new ActionDescriptor();
+                var rNw = new ActionReference();
+                rNw.putClass(charIDToTypeID("Chnl"));
+                m2.putReference(charIDToTypeID("Nw  "), rNw);
+                var a2 = new ActionReference();
+                a2.putEnumerated(charIDToTypeID("Chnl"), charIDToTypeID("Chnl"), charIDToTypeID("Msk "));
+                m2.putReference(charIDToTypeID("At  "), a2);
+                m2.putEnumerated(charIDToTypeID("Usng"), charIDToTypeID("UsrM"), charIDToTypeID("RvlS"));
+                executeAction(charIDToTypeID("Mk  "), m2, DialogModes.NO);
+            }
+        };
+        // ⚠ 判定只看"动作有没有抛错"，不再用 layer.layerMask 反查：
+        //    对图层组（LayerSet）该属性在部分版本返回 null，蒙版明明建成功了也会被误判成失败，
+        //    于是又去试第二种写法，撞上"已有蒙版"→ PS 报"不能完成命令，因为程序错误"
+        var hasMask = false;
+        for (var mi = 1; mi <= 2 && !hasMask; mi++) {
+            try {
+                _addMask(mi);
+                hasMask = true;
+                _pslBLog("STEP7 加蒙版 写法" + mi + " 成功");
+            } catch (eMkx) {
+                mkErr = "写法" + mi + ":" + String(eMkx.message || eMkx);
+                _pslBLog("STEP7 加蒙版 写法" + mi + " 失败 " + mkErr);
+                // 抛错也可能只是"已存在蒙版"，用 DOM 再确认一次（取新引用，旧引用可能已失效）
+                try { layer = doc.activeLayer; } catch (eLy) {}
+                try { if (layer.layerMask) hasMask = true; } catch (eLMx) {}
+            }
+        }
+
+        if (!hasMask) {
+            // 隐藏状态下个别版本不给建蒙版：先显示再试一次
+            _pslBLog("STEP7 重试：先显示图层再加蒙版");
+            try { layer.visible = true; hidden = false; } catch (eV0) {}
+            try { doc.activeLayer = layer; } catch (eAct2) {}
+            for (var mj = 1; mj <= 2 && !hasMask; mj++) {
+                try {
+                    _addMask(mj);
+                    hasMask = true;
+                    _pslBLog("STEP7 重试 写法" + mj + " 成功");
+                } catch (eMky) {
+                    mkErr = "重试写法" + mj + ":" + String(eMky.message || eMky);
+                    _pslBLog("STEP7 重试 写法" + mj + " 失败 " + mkErr);
+                    try { layer = doc.activeLayer; } catch (eLz) {}
+                    try { if (layer.layerMask) hasMask = true; } catch (eLMy) {}
+                }
+            }
+        }
+        if (!hasMask) {
+            try { layer.visible = true; } catch (eV1) {}
+            return "ERR:蒙版创建失败（" + (mkErr || "未知原因") + "）";
+        }
+
+        // 7. 显示素材 + 取消选区
+        step = 8;
+        layer.visible = true;
+        hidden = false;
+        try { doc.selection.deselect(); } catch (eDs) {}
+        _pslBLog("STEP8 完成，素材已显示");
+
+        return "OK:" + _pslBehindLog;
+    } catch (e) {
+        // 失败时别把素材留在隐藏状态：用户看不到会以为没插进去
+        _pslBLog("异常 第" + step + "步 " + e.message + " @" + (e.line || "?"));
+        try { if (hidden && layer) layer.visible = true; } catch (eV) {}
+        try { if (app.documents.length) app.activeDocument.selection.deselect(); } catch (eD2) {}
+        return "ERR:第" + step + "步出错：" + e.message + " @" + (e.line || "?");
+    } finally {
         try { if (prevDlg !== null) app.displayDialogs = prevDlg; } catch (e6) {}
     }
 }
