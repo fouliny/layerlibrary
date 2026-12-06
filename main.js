@@ -7,6 +7,23 @@
 (function () {
   "use strict";
 
+  /* ---------- 顶层错误兜底（必须放在最前） ----------
+     面板脚本只要在模块初始化阶段抛一次错，后面所有代码（包括 init、
+     隐藏"正在扫描素材库"覆盖层的定时器）都不会执行，用户看到的就是
+     永久转圈、整个面板报废。这里先挂监听，任何未捕获错误都：
+       1) 把覆盖层收掉，至少让界面可点（提示去重开面板）
+       2) 在控制台留下完整堆栈，便于定位
+     注意：这段自身不能依赖后面才定义的任何变量。 */
+  window.addEventListener("error", function (ev) {
+    try {
+      var ov = document.getElementById("initLoading");
+      if (ov) ov.hidden = true;
+      var msg = ev && ev.message ? ev.message : "未知脚本错误";
+      console.error("[MuMu助手] 启动脚本异常：", msg, ev && ev.filename, ev && ev.lineno);
+      if (typeof window.__mumuFatalToast === "function") window.__mumuFatalToast(msg);
+    } catch (e) { /* 兜底里再出错就只能放弃 */ }
+  });
+
   /* ---------- 环境探测 ---------- */
   const cep = window.__adobe_cep__ || null;
   const isCEP = !!cep;
@@ -427,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.6";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.7";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -964,6 +981,14 @@
   const currentCatName = $("#currentCatName");
   const itemCount = $("#itemCount");
   let searchInput = $("#searchInput");   // let：输入法上下文失效时会被整体替换（见 IME 模块）
+
+  /* ---------- 输入法（IME）状态：必须在任何 bindIme 调用之前完成初始化 ----------
+     这里踩过一次坑：这些声明原本放在文件末尾 IME 模块里，而弹窗的
+     bindModalInput(modalInput) 在模块初始化阶段就会调用 → 命中 TDZ，
+     抛 ReferenceError，导致整个 main.js 停止执行、面板永久卡在"正在扫描"。 */
+  const IME_ROLES = { search: null, modal: null, dir: null, remote: null };  // 角色 → 当前节点
+  let _imeDirty = true;      // 冷启动也换一次：首帧时 IME 上下文常常尚未就绪
+  let _imeRebuilding = false;
   const catLabel = $("#catLabel");
   const catMenu = $("#catMenu");
   const catMenuList = $("#catMenuList");
@@ -4026,6 +4051,8 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.className = "toast"; }, err ? 4000 : 2200);
   }
+  // 顶层错误兜底用（定义在文件最前，那时 toast 还没就绪，所以走这个钩子）
+  window.__mumuFatalToast = function (m) { toast("脚本异常：" + m + "（请重开面板）", true); };
 
   /* ============================================================
      全局事件
@@ -4048,9 +4075,8 @@
              → 这次按键被系统吞了，立刻换节点，下一个键就能出中文
           3) 拼音组合（选词）期间不重建、不搜索，避免打断候选
      ============================================================ */
-  let _imeDirty = true;        // 冷启动也换一次：首帧时 IME 上下文常常尚未就绪
-  let _imeRebuilding = false;
-  const IME_ROLES = { search: null, modal: null, dir: null, remote: null };   // 角色 → 当前节点
+  // 状态变量（IME_ROLES / _imeDirty / _imeRebuilding）已上移到文件前段，
+  // 因为 bindModalInput 在模块初始化阶段就会被调用，放在这里会命中 TDZ。
 
   // 用同属性的新节点替换 el，保留 value 与光标，再交给 rebind 重新挂监听
   function renewImeNode(el, rebind) {
