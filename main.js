@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.13";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.14";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -674,6 +674,9 @@
   // 删除素材 → 移入回收站（文件不销毁，只换文件夹）
   // ⚠ 本地状态必须立即更新（items → trash），不能只依赖后台增量扫描回推：
   //    扫描是异步的，期间界面状态不对，且扫描失败时素材会"凭空消失"。
+  // ⚠ 性能：整条链路只做 1 次宿主调用（PSL_TrashAsset 内部完成建目录+搬两次文件），
+  //    然后只把这一张卡片从 DOM 里摘掉，不重建整个网格（1200 条库里重建一次
+  //    要几百毫秒，这就是"删除有点卡"的主要原因）。
   async function deleteItem(itemId) {
     const idx = state.items.findIndex((i) => i.id === itemId);
     if (idx < 0) return;
@@ -688,8 +691,7 @@
     });
 
     if (!MOCK && hostReady && it.file) {
-      try { await evalScript("PSL_TrashFolder('" + esc(assetRoot()) + "')"); } catch (e) {}
-      const ok = await moveItemFiles(rec, trashPath());
+      const ok = await trashItemFiles(rec);
       if (!ok) {
         toast("移入回收站失败：文件可能已被手动删除", true);
         // 文件没了也不该让条目卡在库里，记录照样进回收站供后续清理
@@ -699,15 +701,74 @@
     // 立即更新本地状态：从当前分类移除 → 出现在回收站
     state.items.splice(idx, 1);
     missingIds.delete(itemId);
-    rec.id = rec.file || rec.id;          // 文件搬移后路径变了，id 跟随（moveItemFiles 已更新）
+    rec.id = rec.file || rec.id;          // 文件搬移后路径变了，id 跟随（trashItemFiles 已更新）
     state.trash.unshift(rec);
     saveState();
     scheduleIndexWrite();
-    renderAll();
+
+    // 视图更新：能精确定位到这张卡就只摘掉它，否则完整重绘
+    if (!removeCardNode(itemId)) renderAll();
+    else syncCountsAfterRemove();
+
     toast("已移入回收站（可还原）");
 
     // 后台增量校正（磁盘即真相），不阻塞界面
     if (!MOCK && hostReady) runBackgroundSync({ silent: true });
+  }
+
+  // 把一张素材的文件搬进回收站：优先用合并版宿主函数（1 次往返），
+  // 旧版宿主没这个函数时退回原来"建目录 + 逐个搬"的写法
+  async function trashItemFiles(rec) {
+    if (MOCK || !hostReady || !rec.file) return true;
+    try {
+      const r = payload(await evalScript(
+        'PSL_TrashAsset("' + esc(assetRoot()) + '","' + esc(rec.file) + '","' + esc(rec.thumb || "") + '")',
+        30000
+      ));
+      const seg = String(r || "").split(":::");
+      const np = seg[0] || "";
+      if (!np) return false;
+      // 扫描索引跟着换钥匙，下次增量同步零变更（缩略图不进索引，忽略）
+      delete scanIndex[rec.file];
+      if (seg[2]) scanIndex[np] = seg[2];
+      rec.file = np;
+      if (seg[1]) rec.thumb = seg[1]; else delete rec.thumb;
+      rec.id = rec.file;
+      delete rec._thumb;
+      return true;
+    } catch (e) {
+      // 旧宿主（没有 PSL_TrashAsset）→ 退回逐次调用
+      console.warn("[MuMu助手] PSL_TrashAsset 不可用，退回逐次搬移：", e && e.message);
+      try { await evalScript("PSL_TrashFolder('" + esc(assetRoot()) + "')"); } catch (e2) {}
+      return await moveItemFiles(rec, trashPath());
+    }
+  }
+
+  // 只摘掉一张卡片（不重建网格）。返回 false 表示没找到 → 调用方走完整重绘
+  function removeCardNode(itemId) {
+    if (!grid || grid.style.display === "none") return false;
+    const cards = grid.querySelectorAll(".card");
+    for (let i = 0; i < cards.length; i++) {
+      if (cards[i].dataset.id === itemId) {
+        cards[i].remove();
+        // ⚠ 节点缓存按"视图签名"存的，这里改了 DOM 就等于让缓存与签名对不上：
+        //   不清理的话，删完再还原（签名变回原样）会命中缺一张卡的旧节点。
+        _viewCache.clear();
+        _gridCacheKey = "";
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 摘掉卡片后同步计数与空状态，避免为了一个数字重绘整个列表
+  function syncCountsAfterRemove() {
+    try {
+      const n = grid.querySelectorAll(".card").length;
+      itemCount.textContent = n;
+      if (!n) { renderAll(); return; }          // 删空了 → 交给完整渲染去显示空状态
+      emptyState.style.display = "none";
+    } catch (e) { renderAll(); }
   }
 
   // 还原：原分类 → 同名分类 → 默认分类，三级回退
@@ -2211,6 +2272,27 @@
       }
       return np;
     };
+    // 快路径：主文件 + 缩略图在一次宿主调用里搬完（还原/换分类不再等两轮）
+    if (it.file && it.thumb) {
+      try {
+        const r = payload(await evalScript(
+          'PSL_MoveAssetWithThumb("' + esc(it.file) + '","' + esc(it.thumb) + '","' + esc(destDir) + '")'
+        ));
+        const seg = String(r || "").split(":::");
+        if (seg[0]) {
+          delete scanIndex[it.file];
+          if (seg[2]) scanIndex[seg[0]] = seg[2];
+          it.file = seg[0];
+          if (seg[1]) it.thumb = seg[1]; else delete it.thumb;
+          delete it._thumb;
+          it.id = it.file;
+          return true;
+        }
+      } catch (e) {
+        // 旧宿主没有这个函数（或调用异常）→ 落到下面的逐个搬移
+        console.warn("[MuMu助手] PSL_MoveAssetWithThumb 不可用，退回逐个搬移：", e && e.message);
+      }
+    }
     if (it.file) {
       try { it.file = await moveOne(it.file); } catch (e) { ok = false; }
     }

@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.13";
+var PSL_SCRIPT_VERSION = "32.3.14";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -1781,6 +1781,69 @@ function PSL_ImportFile(src, dir) {
 // 复用：删除到回收站 / 跨分类移动 / 还原 / 孤立素材归位
 // 返回 "OK:新路径:::新指纹(mtime:size)"，面板据此同步增量扫描索引
 // ------------------------------------------------------------
+// ------------------------------------------------------------
+// 删除一张素材：建回收站目录 + 搬主文件 + 搬缩略图，全部在一次 IPC 里做完。
+// 原来要 3 次 evalScript（TrashFolder → Move psd → Move png），每次往返
+// 都要等 ExtendScript，删除手感就是"点了半秒没反应"。
+// 返回 "OK:<新psd路径>:::<新png路径>:::<主文件指纹>"
+// ------------------------------------------------------------
+// ------------------------------------------------------------
+// 搬一张素材（主文件 + 缩略图）到指定目录，一次 IPC 完成。
+// 还原/换分类用它，避免"搬 psd 一次、搬 png 再一次"的双份等待。
+// 返回 "OK:<新psd>:::<新png>:::<主文件指纹>"；主文件失败返回 ERR
+// ------------------------------------------------------------
+function PSL_MoveAssetWithThumb(file, thumb, newDir) {
+    try {
+        var folder = _pslDir(newDir);
+        if (!folder) return "ERR:目标目录不可用";
+
+        var outPsd = "", outThumb = "", outFp = "";
+        if (file) {
+            var r1 = PSL_MoveAsset(file, folder.fsName);
+            if (r1.indexOf("OK:") !== 0) return r1;
+            var s1 = r1.substring(3).split(":::");
+            outPsd = s1[0] || "";
+            outFp = s1[1] || "";
+        }
+        if (thumb) {
+            var r2 = PSL_MoveAsset(thumb, folder.fsName);
+            if (r2.indexOf("OK:") === 0) outThumb = r2.substring(3).split(":::")[0] || "";
+        }
+        return "OK:" + outPsd + ":::" + outThumb + ":::" + outFp;
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_TrashAsset(root, file, thumb) {
+    try {
+        var r = _pslDir(root);
+        if (!r) return "ERR:素材根目录不可用，请先在设置里检查保存位置";
+
+        var t = new Folder(r.fsName + "/" + _PSL_TRASH);
+        if (!t.exists && !_pslMkdirs(t)) return "ERR:无法创建回收站文件夹（没有写入权限？）";
+
+        var outPsd = "", outThumb = "", outFp = "";
+        if (file) {
+            var res1 = PSL_MoveAsset(file, t.fsName);
+            if (res1.indexOf("OK:") !== 0) return res1;      // 主文件搬不动 = 整体失败
+            var seg1 = res1.substring(3).split(":::");
+            outPsd = seg1[0] || "";
+            outFp = seg1[1] || "";
+        }
+        if (thumb) {
+            var res2 = PSL_MoveAsset(thumb, t.fsName);
+            if (res2.indexOf("OK:") === 0) {
+                outThumb = res2.substring(3).split(":::")[0] || "";
+            }
+            // 缩略图搬失败不算失败：主文件已进回收站，缩略图丢了只是卡片没图
+        }
+        return "OK:" + outPsd + ":::" + outThumb + ":::" + outFp;
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
 function PSL_MoveAsset(src, newDir) {
     try {
         var s = new File(_pslNorm(src));

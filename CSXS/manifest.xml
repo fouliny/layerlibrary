@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='UTF-8'?>
-<ExtensionManifest ExtensionBundleId="com.pslib.layerlibrary" ExtensionBundleVersion="32.3.13" ExtensionBundleName="MuMuHelper" Version="6.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<ExtensionManifest ExtensionBundleId="com.pslib.layerlibrary" ExtensionBundleVersion="32.3.14" ExtensionBundleName="MuMuHelper" Version="6.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
     <ExtensionList>
-        <Extension Id="com.pslib.layerlibrary.panel" Version="32.3.13"/>
+        <Extension Id="com.pslib.layerlibrary.panel" Version="32.3.14"/>
     </ExtensionList>
     <ExecutionEnvironment>
         <HostList>
