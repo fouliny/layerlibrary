@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.11";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.12";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -540,13 +540,24 @@
 
     if (!await needHost()) { toast("宿主脚本未加载，无法读取图层", true); return; }
 
+    // 每次入库都先问一句名字：输入框里预填当前图层名（多选则是拼接名），
+    // 可以直接改、也可以清空/取消 → 保持默认。名字同时用于文件名与卡片显示名。
+    let nameOverride = "";
+    try {
+      const defName = payload(await evalScript("PSL_SelectedNames()")) || "";
+      const typed = await nativeInput("给素材命名（直接确定=保持默认）", defName);
+      if (typed) nameOverride = typed;       // null=原生框不可用 / ""=取消 → 都用默认名
+    } catch (e) {
+      console.warn("[MuMu助手] 取名失败，改用默认名：", e && e.message);
+    }
+
     let res;
     // 多选合并存：选中几个图层就合并存成一份素材（保持堆叠顺序，插入时整组还原）；
     // 只选 1 个时 hostscript 内部自动走单层保存
-    try { res = await evalScript("PSL_CaptureSelected('" + esc(catPath(target)) + "')"); }
+    try { res = await evalScript("PSL_CaptureSelected('" + esc(catPath(target)) + "','" + esc(nameOverride) + "')"); }
     catch (e) {
       // 旧版脚本没有 PSL_CaptureSelected → 退回单层保存，功能不断
-      try { res = await evalScript("PSL_CaptureLayer('" + esc(catPath(target)) + "')"); }
+      try { res = await evalScript("PSL_CaptureLayer('" + esc(catPath(target)) + "','" + esc(nameOverride) + "')"); }
       catch (e2) { toast("保存失败：" + e2.message, true); return; }
     }
 

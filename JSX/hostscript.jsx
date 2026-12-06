@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.11";
+var PSL_SCRIPT_VERSION = "32.3.12";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -1395,7 +1395,40 @@ function PSL_ScanStep(budget) {
 // 流程：新建透明临时文档 → 把图层 duplicate 过去 → 删掉底部空层
 //       → 按透明像素裁切 → 存 PNG → 关闭临时文档
 // ------------------------------------------------------------
-function PSL_CaptureLayer(dir) {
+// ------------------------------------------------------------
+// 添加入库时，前端要拿"默认名字"弹命名框（用户可改可留空=保持默认）
+//   单选/多层：返回图层名；多选：用「、」拼接（与合并保存的显示名一致）
+// 返回 "OK:<默认名>"
+// ------------------------------------------------------------
+function _pslTrimStr(s) {
+    if (s === undefined || s === null) return "";
+    return String(s).replace(/^\s+/, "").replace(/\s+$/, "");
+}
+
+function PSL_SelectedNames() {
+    try {
+        if (app.documents.length === 0) return "ERR:请先在 Photoshop 中打开一个文档";
+        var doc = app.activeDocument;
+        var ids = [];
+        try { ids = _pslSelectedLayerIds(doc) || []; } catch (e1) { ids = []; }
+        if (ids.length > 1) {
+            var selLayers = [];
+            _pslCollectSelLayers(doc.layers, ids, selLayers);
+            var names = [];
+            for (var i = 0; i < selLayers.length; i++) {
+                try { if (selLayers[i].isBackgroundLayer) continue; } catch (eBg) {}
+                names.push(selLayers[i].name || "图层");
+            }
+            if (names.length > 1) return "OK:" + names.join("、");
+        }
+        var ly = doc.activeLayer;
+        return "OK:" + ((ly && ly.name) ? ly.name : "图层");
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_CaptureLayer(dir, nameOverride) {
     var savedUnits = null, temp = null, srcDoc = null, prevDlg = null;
     try {
         if (app.documents.length === 0) return "ERR:请先在 Photoshop 中打开一个文档";
@@ -1412,7 +1445,7 @@ function PSL_CaptureLayer(dir) {
         var layer = srcDoc.activeLayer;
         if (!layer) return "ERR:当前没有选中的图层";
 
-        var layerName = layer.name || "图层";
+        var layerName = _pslTrimStr(nameOverride) || layer.name || "图层";
         var base = "L_" + _pslSafeName(layerName);
         var psdFile = _pslUniqueFile(folder, base, ".psd");
         var pngFile = _pslUniqueFile(folder, base + "_t", ".png");
@@ -1532,7 +1565,7 @@ function _pslCollectSelLayers(layers, ids, out) {
     }
 }
 
-function PSL_CaptureSelected(dir) {
+function PSL_CaptureSelected(dir, nameOverride) {
     var savedUnits = null, temp = null, srcDoc = null, prevDlg = null;
     try {
         if (app.documents.length === 0) return "ERR:请先在 Photoshop 中打开一个文档";
@@ -1540,7 +1573,7 @@ function PSL_CaptureSelected(dir) {
 
         var ids = _pslSelectedLayerIds(srcDoc);
         // 取不到多选或只选了 1 个 → 走原单层保存流程
-        if (ids.length <= 1) return PSL_CaptureLayer(dir);
+        if (ids.length <= 1) return PSL_CaptureLayer(dir, nameOverride);
 
         var folder = _pslDir(dir);
         if (!folder) return "ERR:素材目录不可用，请在设置里换一个保存位置";
@@ -1559,13 +1592,15 @@ function PSL_CaptureSelected(dir) {
             kept.push(selLayers[s]);
         }
         if (kept.length === 0) return "ERR:选中的图层无法保存（可能是背景层）";
-        if (kept.length === 1) return PSL_CaptureLayer(dir);
+        if (kept.length === 1) return PSL_CaptureLayer(dir, nameOverride);
 
         // 文件名用第一个选中图层名；显示名拼接全部选中图层
-        var fileName = kept[kept.length - 1].name || "图层";
+        // 用户填了自定义名字 → 文件名与显示名都用它
+        var override = _pslTrimStr(nameOverride);
+        var fileName = override || kept[kept.length - 1].name || "图层";
         var dispNames = [];
         for (var n = 0; n < kept.length; n++) dispNames.push(kept[n].name || "图层");
-        var displayName = dispNames.join("、");
+        var displayName = override || dispNames.join("、");
 
         var base = "L_" + _pslSafeName(fileName);
         var psdFile = _pslUniqueFile(folder, base, ".psd");

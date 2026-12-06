@@ -152,7 +152,12 @@ Node 通道函数（都在 `main.js` 的 Node 区块内）：
 **渲染绝不能等扫描**，这是"秒开"的关键；扫描只做后台校正。
 
 ### 7.2 保存素材
-选中图层 → `saveCurrentLayers()` → 宿主 `PSL_CaptureSelected(dir)` 存 PSD + 缩略图（120px）+ `.meta.json` → 前端立即插入条目（不等扫描）→ 后台扫描校正。
+选中图层 → `saveCurrentLayers()` → **先弹命名框**（`PSL_SelectedNames()` 取默认名 → `nativeInput()` 让用户改，清空/取消=保持默认）→ 宿主 `PSL_CaptureSelected(dir, nameOverride)` 存 PSD + 缩略图（120px）+ `.meta.json` → 前端立即插入条目（不等扫描）→ 后台扫描校正。
+
+命名相关约定（改这块别漏）：
+- `nameOverride` 为空串 = 用图层原名，是合法状态，不是"没传"。
+- 名字同时决定**文件名**（`L_<安全化名字>.psd` + `_t.png`）和**卡片显示名**；重名由 `_pslUniqueFile` 自动加后缀，显示名不跟着变。
+- 文件名安全化在宿主 `_pslSafeName()`（去 Windows 非法字符、截 50 字符），前端不要自己拼文件名。
 
 ### 7.3 插入素材
 `insertItem()` → 宿主 `PSL_InsertLayer(path)`：
