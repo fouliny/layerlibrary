@@ -152,7 +152,7 @@ Node 通道函数（都在 `main.js` 的 Node 区块内）：
 **渲染绝不能等扫描**，这是"秒开"的关键；扫描只做后台校正。
 
 ### 7.2 保存素材
-选中图层 → `saveCurrentLayers()` → **先弹命名框**（`PSL_SelectedNames()` 取默认名 → `nativeInput()` 让用户改，清空/取消=保持默认）→ 宿主 `PSL_CaptureSelected(dir, nameOverride)` 存 PSD + 缩略图（120px）+ `.meta.json` → 前端立即插入条目（不等扫描）→ 后台扫描校正。
+选中图层 → `saveCurrentLayers()` → **先弹命名框**（`PSL_SelectedNames()` 取默认名 → `nativeInput()` 让用户改，清空=保持默认，取消=不入库）→ 宿主 `PSL_CaptureSelected(dir, nameOverride)` 存 PSD + 缩略图（120px）+ `.meta.json` → 前端立即插入条目（不等扫描）→ 后台扫描校正。
 
 命名相关约定（改这块别漏）：
 - `nameOverride` 为空串 = 用图层原名，是合法状态，不是"没传"。
@@ -226,7 +226,7 @@ CEP(CEF) 在 Windows 上会**永久性**丢失输入法上下文：英文、空�
 - `askText()` 优先 `await nativeInput()`（→ `PSL_Prompt`），宿主不可用/演示模式才回退面板弹窗；重命名图层、新建分类、重命名分类、素材改名全走这条。
 - 搜索框：**双击**=原生输入框；吞键检测（`watchHungKey`）发现按键被吞时直接 `promptNativeFor("search")`，不再尝试修 DOM。
 - 设置里只保留「重载面板」（在「检查更新」旁边，仅用于面板显示异常，对输入法无效）；搜索的原生输入入口是**双击搜索框**，没有面板按钮了（v32.3.10 起删掉了「输入法急救」整块与「系统输入框」按钮）。
-- 返回值约定：`PSL_Prompt` 返回 `"OK:"+内容`，取消返回 `"OK:"`（空串）；`nativeInput()` 把 `null` 归一为"不可用"、`""` 归一为"取消"。
+- 返回值三态（别混）：`PSL_Prompt` 确认返回 `"OK:"+内容`（内容可能为空串），**取消返回 `"CANCEL"`**；`nativeInput()` 再归一成 —— `undefined`=不可用（调用方兜底）、`null`=用户取消（调用方放弃本次操作）、字符串=确认（可能 `""`）。
 - 新增任何需要中文文本输入的 UI，请直接调 `nativeInput(title, def)`，不要再做 HTML 输入框。
 
 ### 9.1 localStorage 配额

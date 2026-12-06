@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.12";
+var PSL_SCRIPT_VERSION = "32.3.13";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -276,7 +276,9 @@ function PSL_PickFolder(initial) {
 function PSL_Prompt(title, def) {
     try {
         var r = prompt(String(title || "输入"), String(def == null ? "" : def));
-        if (r === null || r === undefined) return "OK:";
+        // ⚠ 取消与"确定但没输入"必须区分开：取消返回 "CANCEL"，
+        //   前端据此判断"用户放弃本次操作"（例如取消就不入库）
+        if (r === null || r === undefined) return "CANCEL";
         return "OK:" + String(r);
     } catch (e) {
         return "ERR:" + e.message;

@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.12";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.13";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -523,10 +523,6 @@
   async function saveCurrentLayers() {
     const target = targetCategory();
 
-    // 欢迎界面下点保存：先切到目标分类（默认 uncat），否则 grid 是隐藏的，
-    // 用户保存完看不到结果，会以为功能失效。
-    if (filterCat === "") setFilter(target);
-
     if (MOCK) {
       const sample = seededNames[state.items.length % seededNames.length];
       state.items.unshift({
@@ -540,16 +536,23 @@
 
     if (!await needHost()) { toast("宿主脚本未加载，无法读取图层", true); return; }
 
-    // 每次入库都先问一句名字：输入框里预填当前图层名（多选则是拼接名），
-    // 可以直接改、也可以清空/取消 → 保持默认。名字同时用于文件名与卡片显示名。
+    // 每次入库都先问一句名字：输入框里预填当前图层名（多选则是拼接名）。
+    //   回车/确定 → 用输入框里的名字（清空则回退默认名）
+    //   点「取消」→ 直接放弃，不入库
+    // ⚠ 这段必须在切分类之前：用户取消时不应该顺手把界面切走
     let nameOverride = "";
     try {
       const defName = payload(await evalScript("PSL_SelectedNames()")) || "";
-      const typed = await nativeInput("给素材命名（直接确定=保持默认）", defName);
-      if (typed) nameOverride = typed;       // null=原生框不可用 / ""=取消 → 都用默认名
+      const typed = await nativeInput("给素材命名（取消=不入库）", defName);
+      if (typed === null) { toast("已取消，未入库"); return; }   // 用户取消 → 不入库
+      if (typed) nameOverride = typed;       // 空串=保持默认名
     } catch (e) {
       console.warn("[MuMu助手] 取名失败，改用默认名：", e && e.message);
     }
+
+    // 欢迎界面下点保存：先切到目标分类（默认 uncat），否则 grid 是隐藏的，
+    // 用户保存完看不到结果，会以为功能失效。
+    if (filterCat === "") setFilter(target);
 
     let res;
     // 多选合并存：选中几个图层就合并存成一份素材（保持堆叠顺序，插入时整组还原）；
@@ -3262,7 +3265,8 @@
     // 宿主不可用（演示模式 / 还没连上）时，才退回下面的面板弹窗。
     if (hostReady && !MOCK) {
       const v = await nativeInput(title, def);
-      if (v !== null) return v === "" ? null : v;   // 空串 = 用户取消
+      // undefined = 原生框不可用 → 落到下面的面板弹窗兜底
+      if (v !== undefined) return (v === null || v === "") ? null : v;
     }
     return new Promise((resolve) => {
       // 上一个弹窗若还挂着，先结掉，避免 resolve 泄漏
@@ -4155,13 +4159,13 @@
 
   /* ---------- PS 原生输入框（唯一 100% 可靠的输入通道） ----------
      ExtendScript 的 prompt() 弹的是 Photoshop 自己的窗口，走 Windows 原生
-     输入法通道，不受 CEP/Chromium 影响。返回值约定：
-       null = 不可用（演示模式 / 宿主未连接 / 出错）
-       ""   = 用户取消
-       其他 = 输入内容 */
+     输入法通道，不受 CEP/Chromium 影响。返回值约定（三态，别混）：
+       undefined = 不可用（演示模式 / 宿主未连接 / 出错）→ 调用方自行兜底
+       null      = 用户点了「取消」→ 调用方放弃本次操作
+       "" / 文本 = 用户确认了，内容是输入框里的值（可能是空串） */
   let _nativeInputBusy = false;
   async function nativeInput(title, def) {
-    if (MOCK || !hostReady || _nativeInputBusy) return null;
+    if (MOCK || !hostReady || _nativeInputBusy) return undefined;
     _nativeInputBusy = true;
     try {
       // 原生对话框会阻塞 PS 主线程直到用户确认，超时给足
@@ -4169,10 +4173,12 @@
         'PSL_Prompt("' + esc(title || "输入") + '","' + esc(def == null ? "" : String(def)) + '")',
         1800000
       );
-      return payload(r);
+      if (r === "CANCEL" || r.indexOf("CANCEL") === 0) return null;   // 取消
+      if (r.indexOf("OK:") !== 0) return undefined;                   // 意料外返回
+      return r.slice(3);
     } catch (e) {
       console.warn("[IME] 原生输入框不可用：", e && e.message);
-      return null;
+      return undefined;
     } finally {
       _nativeInputBusy = false;
     }
@@ -4184,8 +4190,8 @@
     if (!el || _nativeInputBusy) return;
     const titles = { search: "搜索图层", dir: "素材保存目录", remote: "远程素材库路径" };
     const v = await nativeInput(titles[role] || "输入", el.value || "");
-    if (v === null) { toast("PS 原生输入框暂时不可用，请重开面板", true); return; }
-    if (v === "") return;                       // 取消
+    if (v === undefined) { toast("PS 原生输入框暂时不可用，请重开面板", true); return; }
+    if (v === null || v === "") return;         // 取消 / 没填
     el.value = v;
     if (role === "search") {
       searchTerm = v;
