@@ -427,7 +427,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.5";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.6";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -3231,15 +3231,12 @@
         //   新节点强制重新初始化（Vue 等 SPA 的弹窗 input 每次打开都是新节点，所以正常）
         const prevVal = modalInput.value;
         const fresh = modalInput.cloneNode(false);
-        fresh.addEventListener("keydown", modalKeydown);
         modalInput.parentNode.replaceChild(fresh, modalInput);
         modalInput = fresh;
         modalInput.value = prevVal;
+        bindModalInput(modalInput);     // 内部会挂 keydown + IME 自愈
         modalInput.focus();
         modalInput.select();
-        // 弹窗不关、用户点了 PS 画布再回来接着打字时，IME 上下文同样会死：
-        // 用同一套"失焦回来就换节点"的守卫（guardIme 定义在文件后段的 IME 模块里）
-        guardIme(modalInput, bindModalInput, () => modalInput);
       }, 30);
     });
   }
@@ -3250,6 +3247,7 @@
   function bindModalInput(el) {
     modalInput = el;
     el.addEventListener("keydown", modalKeydown);
+    bindIme(el, "modal");
   }
   $("#modalOk").addEventListener("click", () => finishModal(modalInput.value));
   $("#modalCancel").addEventListener("click", () => finishModal(null));
@@ -4038,18 +4036,21 @@
   });
   /* ============================================================
      输入法（IME）韧性处理
-     —— CEP/CEF（Windows）会偶发丢失"输入法上下文"：点进输入框后拼音打不出来，
-        但英文和空格正常（它们不需要 IME 上下文，走普通按键事件）。
-        两个最有效的补救手段：
-          1) 换一个全新的 input 节点 —— CEF 会为新节点重新建立 IME 上下文
-             （这也是 Vue 等 SPA 的弹窗输入框不容易出问题的原因：它们每次都是新节点）
-          2) 组合输入期间（composition）不重建 DOM、不触发搜索
-        失效时机有规律：面板失焦（点了 PS 画布）之后再回来，上下文最容易死。
-        所以这里记录"失焦过"，在下次聚焦时顺手把节点换新。
+     —— CEP/CEF（Windows）会丢失"输入法上下文"：拼音打不出来，英文和空格正常
+        （英文走普通按键事件，不需要 IME 上下文）。
+        最容易死的时机是实测出来的：Alt+Tab 切到桌面 / 点别的程序再切回 PS。
+        此时输入框往往仍是"聚焦"状态，不会再触发 focus 事件 ——
+        所以只监听 focus 是修不好的（v32.3.5 就是这么失效的）。
+        三层兜底：
+          1) 每 400ms 轮询 document.hasFocus()：false→true（切回来）时，
+             若正好有输入框处于聚焦态，立刻换新节点重建上下文
+          2) 吞键检测：文本框里按下可打印字符，90ms 内 value 没变化
+             → 这次按键被系统吞了，立刻换节点，下一个键就能出中文
+          3) 拼音组合（选词）期间不重建、不搜索，避免打断候选
      ============================================================ */
   let _imeDirty = true;        // 冷启动也换一次：首帧时 IME 上下文常常尚未就绪
   let _imeRebuilding = false;
-  window.addEventListener("blur", () => { _imeDirty = true; });
+  const IME_ROLES = { search: null, modal: null, dir: null, remote: null };   // 角色 → 当前节点
 
   // 用同属性的新节点替换 el，保留 value 与光标，再交给 rebind 重新挂监听
   function renewImeNode(el, rebind) {
@@ -4057,48 +4058,88 @@
     _imeRebuilding = true;
     const val = el.value;
     const pos = el.selectionStart, posEnd = el.selectionEnd;
-    const fresh = el.cloneNode(false);         // 只复制属性，不带旧监听器
+    const fresh = el.cloneNode(false);          // 只复制属性，不带旧监听器
     fresh.value = val;
     el.parentNode.replaceChild(fresh, el);
     _imeRebuilding = false;
     rebind(fresh);
-    console.log("[IME] 已重建输入节点：" + (el.id || el.className || "input"));
     fresh.focus();
     try {
       fresh.setSelectionRange(pos == null ? val.length : pos, posEnd == null ? val.length : posEnd);
-    } catch (e) { /* type=search 等类型不支持选区，忽略 */ }
+    } catch (e) { /* 该 input 类型不支持选区，忽略 */ }
     return fresh;
   }
 
-  // 给文本输入框挂"IME 假死自愈"：聚焦时若期间失焦过，先换节点再让用户输入
-  function guardIme(el, rebind, getCurrent) {
+  // 按角色修复：换节点 + 重新绑定
+  function repairIme(role) {
+    const cur = IME_ROLES[role];
+    if (!cur || !cur.isConnected) return;
+    console.log("[IME] 重建输入节点：" + role);
+    if (role === "search") renewImeNode(cur, bindSearchInput);
+    else if (role === "modal") renewImeNode(cur, bindModalInput);
+    else if (role === "dir") renewImeNode(cur, (n) => { setDir = n; bindIme(n, role); });
+    else if (role === "remote") renewImeNode(cur, (n) => { setRemote = n; bindIme(n, role); });
+  }
+
+  function roleOf(el) {
+    for (const k in IME_ROLES) if (IME_ROLES[k] === el) return k;
+    return null;
+  }
+
+  // 吞键检测：可打印字符按下后 90ms 内 value 没变 → 判定输入法上下文失效
+  let _hungTimer = null;
+  function watchHungKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.isComposing || e.keyCode === 229) return;      // 组合中，正常
+    if (!e.key || e.key.length !== 1) return;            // 只看可打印字符
+    const el = e.target;
+    const role = roleOf(el);
+    if (!role) return;
+    const before = el.value;
+    clearTimeout(_hungTimer);
+    _hungTimer = setTimeout(() => {
+      const cur = IME_ROLES[role];
+      if (!cur || document.activeElement !== cur) return;
+      if (cur.value !== before) return;                  // 值变了 = 正常上屏
+      repairIme(role);
+    }, 90);
+  }
+
+  // 统一挂载：注册角色 + 吞键检测 + "失焦回来后首次聚焦"换节点
+  function bindIme(el, role) {
+    IME_ROLES[role] = el;
+    el.addEventListener("keydown", watchHungKey);
     el.addEventListener("focus", () => {
       if (!_imeDirty) return;
       _imeDirty = false;
       // 延后一拍：在 focus 事件里直接摘掉刚获得焦点的节点，CEF 上会丢焦点
       setTimeout(() => {
-        const cur = getCurrent ? getCurrent() : el;
-        if (!cur.isConnected || document.activeElement !== cur) return;   // 用户已点走，别抢
-        renewImeNode(cur, rebind);
+        if (IME_ROLES[role] !== el || document.activeElement !== el) return;
+        repairIme(role);
       }, 0);
     });
   }
+
+  // 焦点轮询：CEP 里 window 的 blur/focus 经常不触发，只能自己看 hasFocus()
+  let _lastHasFocus = document.hasFocus();
+  setInterval(function () {
+    const f = document.hasFocus();
+    if (f && !_lastHasFocus) {
+      _imeDirty = true;
+      const role = roleOf(document.activeElement);
+      if (role) { _imeDirty = false; repairIme(role); }   // 切回来时输入框还聚焦着：立刻修
+    }
+    _lastHasFocus = f;
+  }, 400);
+  window.addEventListener("blur", () => { _imeDirty = true; });
 
   /* ---------- 搜索框 ---------- */
   let _searchTimer = null;
   let _searchComposing = false;
 
-  function onSearchFocus() {
-    if (!_imeDirty) return;
-    _imeDirty = false;
-    setTimeout(() => {
-      if (!searchInput.isConnected || document.activeElement !== searchInput) return;
-      renewImeNode(searchInput, bindSearchInput);
-    }, 0);
-  }
-
   function bindSearchInput(el) {
     searchInput = el;
+    bindIme(el, "search");
     el.addEventListener("input", (e) => {
       // 拼音还没上屏时不搜索，否则卡片会跟着拼音字母乱跳
       if (_searchComposing) return;
@@ -4113,14 +4154,11 @@
       searchTerm = e.target.value;
       renderGrid();
     });
-    el.addEventListener("focus", onSearchFocus);
   }
 
-  // 设置里的两个文本框也挂上 IME 自愈：这两个都要输入中文路径
-  guardIme(setDir, (el) => { setDir = el; }, () => setDir);
-  guardIme(setRemote, (el) => { setRemote = el; }, () => setRemote);
-
   bindSearchInput(searchInput);
+  bindIme(setDir, "dir");        // 设置里两个文本框也要输中文路径
+  bindIme(setRemote, "remote");
 
   // 排序：3 个 key 互斥（点谁亮谁）+ 方向按钮切换 asc/desc
   const sortKeys = $$(".sort-key");
