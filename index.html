@@ -270,15 +270,6 @@
         </div>
       </div>
 
-      <div class="field">
-        <label>输入法急救（中文打不出来时用）</label>
-        <div class="path-row">
-          <button class="btn-primary" id="imeReload" type="button" title="重载面板脚本（对输入法失效基本无效，仅用于面板显示异常时）">重载面板</button>
-          <button class="btn-primary" id="imeNative" type="button" title="弹出 Photoshop 原生输入框，完全绕开面板输入法，用来输搜索词">系统输入框</button>
-        </div>
-        <div class="hint">面板跑在 Chrome 内核里，Windows 下会彻底丢失系统输入法（英文能打、中文不出字），重载面板也救不回来。现在：搜索框<b>双击</b>即用 PS 原生输入框；打字被吞时会自动弹出系统输入框；改名/新建分类已全部改走 PS 系统对话框。</div>
-      </div>
-
       <div class="modal-actions">
         <button class="btn-flat" id="setCancel" type="button">取消</button>
         <button class="btn-primary sm" id="setOk" type="button">保存</button>
@@ -288,6 +279,7 @@
         <div id="verText">MuMu助手</div>
         <div style="margin-top:6px;">
           <button class="btn-primary sm" id="updateCheck" type="button" title="检查 GitHub 上是否有新版本，发现后静默下载并覆盖更新">检查更新</button>
+          <button class="btn-flat sm" id="imeReload" type="button" style="margin-left:6px;flex:none;padding:0 10px;" title="重载面板页面与宿主脚本（面板显示异常时用，素材与设置不会丢）">重载面板</button>
         </div>
       </div>
       <div id="updateProgress" hidden style="margin-top:8px;">

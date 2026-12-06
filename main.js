@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.9";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.10";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4246,21 +4246,15 @@
   bindIme(setDir, "dir");        // 设置里两个文本框也要输中文路径
   bindIme(setRemote, "remote");
 
-  /* ---------- 输入法急救（设置里的两个按钮） ----------
-     CEP 的输入法问题属于 Chromium 层面，纯前端没法百分之百修好，
-     所以留两条一定能走通的路：
-       1) 重载面板：重新加载 HTML/JS，输入法上下文随之重建（数据都在 localStorage）
-       2) 系统输入框：走 PS 原生 prompt()，完全绕开面板输入法，用来输搜索词 */
+  /* ---------- 重载面板（设置里，位于「检查更新」旁边） ----------
+     只用于面板显示异常时重新加载页面：数据都在 localStorage，重载不丢。
+     注意：输入法失效重载也没用（Chromium 窗口级 IME 绑定），中文输入走
+     下方的原生对话框通道（askText / 双击搜索框 / 吞键自动弹出）。 */
   const imeReloadBtn = $("#imeReload");
   if (imeReloadBtn) imeReloadBtn.addEventListener("click", () => {
     try { saveState(); saveSettings(); } catch (e) {}
     console.log("[IME] 用户触发重载面板");
     location.reload();
-  });
-  const imeNativeBtn = $("#imeNative");
-  if (imeNativeBtn) imeNativeBtn.addEventListener("click", async () => {
-    closeSettings();
-    await promptNativeFor("search");
   });
 
   // 排序：3 个 key 互斥（点谁亮谁）+ 方向按钮切换 asc/desc
