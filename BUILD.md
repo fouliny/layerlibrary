@@ -265,7 +265,21 @@ git push origin main
 - 面板最小宽度：`manifest.xml` 的 `MinSize.Width=320` 必须与 `styles.css` 的 `.panel{min-width:320px}` 一致。
 - 不要从**开发目录**跑 `一键部署MuMu助手.bat`：它全量复制，会把 `temp/`、`releases/`、`.git/` 一起搬过去。
 
-### 9.8 不要在没有 Photoshop 的情况下声称"功能已验证"
+### 9.8 设置面板是"即时生效"，没有保存按钮（v32.3.11 起）
+每个控件的落盘时机（改这些控件时别退回成"点保存统一提交"）：
+
+| 控件 | 触发时机 | 落盘动作 |
+|---|---|---|
+| `#setClick` 点击方式 | `change` | `settings.clickMode` → `saveSettings()` → `renderGrid()` |
+| `#setSize` 缩略图大小 | 拖动 `input` 实时预览；`input` 停 400ms / `change` 时落盘 | `settings.cardSize` |
+| `#setRemote` 远程路径 | `change`（失焦/回车） | `settings.remotePath`，清空 `remoteStatus` |
+| `#setDir` 素材目录 | `change` 或「浏览」选中后 | `applyDirChange()`：`PSL_EnsureFolder` 校验 → `settings.assetDir` → `rebuildForNewLibrary()` 全量重建 |
+| 主题 chip | 点击 | `settings.theme` + 立即 `applyPresetTheme` |
+
+⚠ 素材目录**不能**绑在 `input` 上：每敲一个字符都会走一次全量重建。清空输入框视为无效输入（回填原值 + 提示），不允许把 `assetDir` 改成空。
+⚠ 关闭设置面板只有两条路：点遮罩空白处、按 Esc。`#setOk` / `#setCancel` 已删除，别再往 HTML 里加回来。
+
+### 9.9 不要在没有 Photoshop 的情况下声称"功能已验证"
 本仓库大量逻辑依赖 PS 运行时（选主体、蒙版、图层复制）。无 PS 时只能做到：`node --check` 语法通过 + 纯 JS 逻辑（扫描/索引）在 Node 里跑通。**汇报时必须区分"语法/逻辑验证"和"真机验证"。**
 
 ---

@@ -249,10 +249,10 @@
           <input type="text" id="setRemote" spellcheck="false" placeholder="smb://服务器/共享/素材库、\\服务器\共享 或 /Volumes/…" />
         </div>
         <div class="path-row" style="margin-top:6px;">
-          <button class="btn-primary" id="remoteCheck" type="button" title="手动检查远程素材，有更新就同步到本地">检查素材</button>
-          <button class="btn-primary" id="rebuildIndex" type="button" title="以磁盘文件夹为准强制重建全部素材索引，磁盘有但面板不显示时点它">重建索引</button>
+          <button class="btn-primary" id="remoteCheck" type="button" title="手动检查远程素材，有更新就同步到本地">检查远程素材</button>
+          <button class="btn-primary" id="rebuildIndex" type="button" title="以磁盘文件夹为准强制重建全部素材索引，磁盘有但面板不显示时点它">重建本地索引</button>
         </div>
-        <div class="hint">支持 SMB 共享（Windows：smb:// 或 \\服务器\共享；Mac：/Volumes/共享名/素材库，需先在访达挂载）。仅点击「检查素材」时同步，不会自动更新。</div>
+        <div class="hint">支持 SMB 共享（Windows：smb:// 或 \\服务器\共享；Mac：/Volumes/共享名/素材库，需先在访达挂载）。仅点击「检查远程素材」时同步，不会自动更新。</div>
         <div class="remote-status" id="remoteStatus"></div>
         <div id="syncProgress" hidden style="margin-top:6px;">
           <div class="upd-bar"><div class="upd-fill" id="syncFill"></div></div>
@@ -270,10 +270,7 @@
         </div>
       </div>
 
-      <div class="modal-actions">
-        <button class="btn-flat" id="setCancel" type="button">取消</button>
-        <button class="btn-primary sm" id="setOk" type="button">保存</button>
-      </div>
+      <div class="hint" style="margin-top:2px;text-align:center;">以上修改即时生效，点击面板外关闭</div>
 
       <div class="hint" style="margin-top:6px;text-align:center;">
         <div id="verText">MuMu助手</div>

@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.10";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.11";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -3364,7 +3364,6 @@
   function closeSettings() { setMask.hidden = true; }
 
   $("#settingsBtn").addEventListener("click", openSettings);
-  $("#setCancel").addEventListener("click", closeSettings);
   setMask.addEventListener("mousedown", (e) => { if (e.target === setMask) closeSettings(); });
 
   // 作者 VX：点击复制到剪贴板
@@ -3435,6 +3434,7 @@
     try {
       const r = await evalScript("PSL_PickFolder('" + esc(setDir.value) + "')");
       setDir.value = payload(r);
+      await applyDirChange();      // 选完目录立刻生效，不需要再点保存
     } catch (e) {
       if (e.message !== "CANCEL") toast("选择目录失败：" + e.message, true);
     }
@@ -3447,35 +3447,37 @@
     catch (e) { toast("打开失败：" + e.message, true); }
   });
 
-  $("#setOk").addEventListener("click", async () => {
-    const oldDir = String(settings.assetDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    let newDir = String(setDir.value || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  /* ---------- 设置面板：改完即生效（没有保存/取消按钮） ----------
+     每个控件改动后立刻写 settings + 落盘，不需要点保存；
+     素材目录特殊：只在输入框失焦/回车（change）时才校验并换库，
+     否则每敲一个字符就会触发一次全量重建。 */
+  const normDir = (s) => String(s || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
 
-    // 先落地不涉及文件系统的设置
-    settings.clickMode = setClick.value === "double" ? "double" : "single";
-    settings.cardSize = Number(setSize.value) || 120;
-    settings.theme = settings.theme || "midgray";   // 主题已在选择时写入，这里确保有值
-    settings.remotePath = (setRemote.value || "").trim();
-
-    if (!MOCK && hostReady && newDir && newDir !== oldDir) {
-      // 校验目录可写
-      let real;
-      try { real = payload(await evalScript("PSL_EnsureFolder('" + esc(newDir) + "')")); }
-      catch (e) { toast("保存位置无效：" + e.message, true); return; }
-      newDir = real;
-
+  let _applyingDir = false;
+  async function applyDirChange() {
+    if (_applyingDir) return;
+    const oldDir = normDir(settings.assetDir);
+    const rawDir = String(setDir.value || "").trim();
+    let newDir = normDir(rawDir);
+    if (newDir === oldDir) return;
+    if (!newDir) {                                  // 清空输入框不算换库
+      setDir.value = settings.assetDir || "";
+      toast("素材保存位置不能为空", true);
+      return;
+    }
+    _applyingDir = true;
+    try {
+      if (!MOCK && hostReady) {
+        // 校验目录可写（不存在就创建）
+        try { newDir = payload(await evalScript("PSL_EnsureFolder('" + esc(newDir) + "')")); }
+        catch (e) { toast("保存位置无效：" + e.message, true); setDir.value = settings.assetDir || ""; return; }
+      }
       // ⚠ 换库 = 纯粹切到另一个库：旧库的分类结构绝不带进新库（由 rebuildForNewLibrary 统一处理）
       settings.assetDir = newDir;
-    } else if (MOCK) {
-      settings.assetDir = newDir;
-    }
-
-    saveSettings();
-    applyCardSize();
-
-    // 切换素材目录：强制全量重建 —— 丢弃全部旧库缓存，以新库磁盘为唯一来源
-    if (newDir !== oldDir) {
+      saveSettings();
+      setDir.value = newDir;
       await rebuildForNewLibrary();
+
       if (isCEP && hostReady) {
         // 自动进入第一个有素材的分类（没有则回欢迎界面/空状态）
         const counts = {};
@@ -3492,21 +3494,52 @@
           const retryRebuild = async () => {
             if (state.items.length || tries >= 3) return;
             tries++;
-            console.warn("[MuMu助手] 切库重建后仍为 0 条，第 " + tries + " 次重试");
+            console.warn("[MuMu助手] 换库重建后仍为 0 条，第 " + tries + " 次重试");
             try { await rebuildForNewLibrary(); renderAll(); } catch (e) { console.error("[MuMu助手] 重试重建失败:", e); }
             if (!state.items.length) setTimeout(retryRebuild, 3000);
           };
           setTimeout(retryRebuild, 3000);
         }
+        renderGrid();
         toast("已切换到新素材库");
       } else {
         toast("已切换保存位置（重开面板后重新联动 PS）");
       }
+    } finally {
+      _applyingDir = false;
     }
+  }
+  setDir.addEventListener("change", applyDirChange);
+  setDir.addEventListener("keydown", (e) => { if (e.key === "Enter") setDir.blur(); });
 
+  // 点击方式：改完即生效
+  setClick.addEventListener("change", () => {
+    settings.clickMode = setClick.value === "double" ? "double" : "single";
+    saveSettings();
     renderGrid();
-    closeSettings();
-    if (oldDir === newDir) toast("设置已保存");
+  });
+
+  // 缩略图尺寸：拖动实时预览，停下 400ms 后落盘
+  let _sizeSaveTimer = null;
+  setSize.addEventListener("input", () => {
+    clearTimeout(_sizeSaveTimer);
+    _sizeSaveTimer = setTimeout(() => {
+      settings.cardSize = Number(setSize.value) || 120;
+      saveSettings();
+    }, 400);
+  });
+  setSize.addEventListener("change", () => {
+    settings.cardSize = Number(setSize.value) || 120;
+    saveSettings();
+  });
+
+  // 远程路径：失焦即存，不用等保存
+  setRemote.addEventListener("change", () => {
+    const v = String(setRemote.value || "").trim();
+    if (v === String(settings.remotePath || "")) return;
+    settings.remotePath = v;
+    saveSettings();
+    setRemoteStatus("");
   });
 
   /* ============================================================
@@ -3518,7 +3551,7 @@
     remoteStatusEl.className = "remote-status" + (ok === undefined ? "" : ok ? " ok" : " err");
   }
 
-  // 操作进度条（「检查素材」「重建索引」共用）：pct 传 null 隐藏，0-100 显示
+  // 操作进度条（「检查远程素材」「重建本地索引」共用）：pct 传 null 隐藏，0-100 显示
   function setSyncProgress(pct, text) {
     if (!syncProgress) return;
     if (pct == null) { syncProgress.hidden = true; return; }
@@ -3551,7 +3584,7 @@
           const pct = Math.round(cur / tot * 100);
           setSyncProgress(pct, "正在复制素材 " + cur + "/" + tot + " 个分类" + (parts[3] ? "：" + parts[3] : ""));
         } else if (parts[0] === "STEP:DONE") {
-          setSyncProgress(100, "复制完成，正在重建索引…");
+          setSyncProgress(100, "复制完成，正在更新本地索引…");
         }
       } catch (e) { /* 轮询失败忽略，下次再试 */ }
     }, 500);
@@ -3584,7 +3617,7 @@
     }
   }
 
-  // 统一入口：设置面板「检查素材」按钮
+  // 统一入口：设置面板「检查远程素材」按钮
   async function syncRemoteAssets() {
     if (MOCK) { toast("演示模式不支持远程同步", true); return; }
     if (!hostReady) { toast("PS 联动未就绪，请重开面板后重试", true); return; }
@@ -3794,7 +3827,7 @@
     } finally {
       stopSyncPoll();
       rebuildIndex.disabled = false;
-      rebuildIndex.textContent = "重建索引";
+      rebuildIndex.textContent = "重建本地索引";
       remoteCheck.disabled = false;
     }
   }
