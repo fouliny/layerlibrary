@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.7";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.8";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4086,6 +4086,9 @@
     const pos = el.selectionStart, posEnd = el.selectionEnd;
     const fresh = el.cloneNode(false);          // 只复制属性，不带旧监听器
     fresh.value = val;
+    // 先显式 blur 再换节点：某些 CEF 版本只有收到真正的 blur/focus 事件，
+    // 才会把"输入法组合状态"复位（单纯替换节点不一定触发）
+    try { el.blur(); } catch (e) {}
     el.parentNode.replaceChild(fresh, el);
     _imeRebuilding = false;
     rebind(fresh);
@@ -4185,6 +4188,31 @@
   bindSearchInput(searchInput);
   bindIme(setDir, "dir");        // 设置里两个文本框也要输中文路径
   bindIme(setRemote, "remote");
+
+  /* ---------- 输入法急救（设置里的两个按钮） ----------
+     CEP 的输入法问题属于 Chromium 层面，纯前端没法百分之百修好，
+     所以留两条一定能走通的路：
+       1) 重载面板：重新加载 HTML/JS，输入法上下文随之重建（数据都在 localStorage）
+       2) 系统输入框：走 PS 原生 prompt()，完全绕开面板输入法，用来输搜索词 */
+  const imeReloadBtn = $("#imeReload");
+  if (imeReloadBtn) imeReloadBtn.addEventListener("click", () => {
+    try { saveState(); saveSettings(); } catch (e) {}
+    console.log("[IME] 用户触发重载面板");
+    location.reload();
+  });
+  const imeNativeBtn = $("#imeNative");
+  if (imeNativeBtn) imeNativeBtn.addEventListener("click", async () => {
+    try {
+      const kw = payload(await evalScript('PSL_Prompt("搜索图层（系统输入框）","' + esc(searchTerm) + '")'));
+      if (kw === "") { toast("已取消"); return; }      // prompt 返回 null 时宿主给的是空串
+      searchInput.value = kw;
+      searchTerm = kw;
+      closeSettings();
+      renderGrid();
+    } catch (e) {
+      toast("系统输入框不可用：" + e.message, true);
+    }
+  });
 
   // 排序：3 个 key 互斥（点谁亮谁）+ 方向按钮切换 asc/desc
   const sortKeys = $$(".sort-key");

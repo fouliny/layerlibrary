@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.7";
+var PSL_SCRIPT_VERSION = "32.3.8";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -261,6 +261,23 @@ function PSL_PickFolder(initial) {
                            : Folder.selectDialog("选择 MuMu助手 素材保存位置");
         if (!picked) return "ERR:CANCEL";
         return "OK:" + _pslNorm(picked.fsName);
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+// ------------------------------------------------------------
+// 原生文本输入框（输入法兜底）
+// 面板是 Chrome 内核，偶尔丢失系统输入法（英文能打、中文不出字），
+// 这里用 ExtendScript 的 prompt()，它弹的是 PS 原生对话框，
+// 走的是 Windows 自己的输入法通道，一定能打中文。
+// 取消返回 "OK:"（空串），前端按"未输入"处理。
+// ------------------------------------------------------------
+function PSL_Prompt(title, def) {
+    try {
+        var r = prompt(String(title || "输入"), String(def == null ? "" : def));
+        if (r === null || r === undefined) return "OK:";
+        return "OK:" + String(r);
     } catch (e) {
         return "ERR:" + e.message;
     }

@@ -270,6 +270,15 @@
         </div>
       </div>
 
+      <div class="field">
+        <label>输入法急救（中文打不出来时用）</label>
+        <div class="path-row">
+          <button class="btn-primary" id="imeReload" type="button" title="重载面板脚本，通常能立刻恢复中文输入；素材与设置不会丢">重载面板</button>
+          <button class="btn-primary" id="imeNative" type="button" title="弹出 Photoshop 原生输入框，完全绕开面板输入法，用来输搜索词">系统输入框</button>
+        </div>
+        <div class="hint">面板跑在 Chrome 内核里，偶尔会丢失系统输入法（表现为英文能打、中文不出字）。「重载面板」可恢复；「系统输入框」走 PS 原生对话框，输入法一定可用。</div>
+      </div>
+
       <div class="modal-actions">
         <button class="btn-flat" id="setCancel" type="button">取消</button>
         <button class="btn-primary sm" id="setOk" type="button">保存</button>
