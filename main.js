@@ -444,7 +444,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.8";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.9";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -3242,7 +3242,17 @@
     else if (e.key === "Escape") { e.preventDefault(); finishModal(null); }
   }
 
-  function askText(title, def) {
+  async function askText(title, def) {
+    // ⚠ 优先用 PS 原生输入框，而不是面板里的 HTML 弹窗。
+    // 实测结论：CEP 面板的输入法上下文一旦失效，换节点、显式 blur、甚至
+    // 重载整个面板都救不回来（重载只重建页面，重建不了 Chromium 那层 IME 绑定）。
+    // ExtendScript 的 prompt() 是 Photoshop 自己的窗口，走 Windows 原生输入法
+    // 通道，中文一定打得出来 —— 所以改名/新建分类这类"一次性输入"直接走原生。
+    // 宿主不可用（演示模式 / 还没连上）时，才退回下面的面板弹窗。
+    if (hostReady && !MOCK) {
+      const v = await nativeInput(title, def);
+      if (v !== null) return v === "" ? null : v;   // 空串 = 用户取消
+    }
     return new Promise((resolve) => {
       // 上一个弹窗若还挂着，先结掉，避免 resolve 泄漏
       if (modalResolve) { const r = modalResolve; modalResolve = null; r(null); }
@@ -4099,6 +4109,47 @@
     return fresh;
   }
 
+  /* ---------- PS 原生输入框（唯一 100% 可靠的输入通道） ----------
+     ExtendScript 的 prompt() 弹的是 Photoshop 自己的窗口，走 Windows 原生
+     输入法通道，不受 CEP/Chromium 影响。返回值约定：
+       null = 不可用（演示模式 / 宿主未连接 / 出错）
+       ""   = 用户取消
+       其他 = 输入内容 */
+  let _nativeInputBusy = false;
+  async function nativeInput(title, def) {
+    if (MOCK || !hostReady || _nativeInputBusy) return null;
+    _nativeInputBusy = true;
+    try {
+      // 原生对话框会阻塞 PS 主线程直到用户确认，超时给足
+      const r = await evalScript(
+        'PSL_Prompt("' + esc(title || "输入") + '","' + esc(def == null ? "" : String(def)) + '")',
+        1800000
+      );
+      return payload(r);
+    } catch (e) {
+      console.warn("[IME] 原生输入框不可用：", e && e.message);
+      return null;
+    } finally {
+      _nativeInputBusy = false;
+    }
+  }
+
+  // 把某个输入框的输入动作转交原生对话框（面板输入法已失效时用）
+  async function promptNativeFor(role) {
+    const el = IME_ROLES[role];
+    if (!el || _nativeInputBusy) return;
+    const titles = { search: "搜索图层", dir: "素材保存目录", remote: "远程素材库路径" };
+    const v = await nativeInput(titles[role] || "输入", el.value || "");
+    if (v === null) { toast("PS 原生输入框暂时不可用，请重开面板", true); return; }
+    if (v === "") return;                       // 取消
+    el.value = v;
+    if (role === "search") {
+      searchTerm = v;
+      clearTimeout(_searchTimer);
+      renderGrid();
+    }
+  }
+
   // 按角色修复：换节点 + 重新绑定
   function repairIme(role) {
     const cur = IME_ROLES[role];
@@ -4130,7 +4181,11 @@
       const cur = IME_ROLES[role];
       if (!cur || document.activeElement !== cur) return;
       if (cur.value !== before) return;                  // 值变了 = 正常上屏
-      repairIme(role);
+      // 值没变 = 这次按键被系统吞了，说明面板输入法已经断开。
+      // 实测这种断开重载面板也救不回来，所以不再折腾 DOM，
+      // 直接把这一格交给 PS 原生输入框（能打中文，且带出当前值）。
+      console.log("[IME] 检测到按键被吞，转交原生输入框：" + role);
+      promptNativeFor(role);
     }, 90);
   }
 
@@ -4183,6 +4238,8 @@
       searchTerm = e.target.value;
       renderGrid();
     });
+    // 双击搜索框 = 用 PS 原生输入框输入（面板输入法不可用时的可靠通道）
+    el.addEventListener("dblclick", () => { promptNativeFor("search"); });
   }
 
   bindSearchInput(searchInput);
@@ -4202,16 +4259,8 @@
   });
   const imeNativeBtn = $("#imeNative");
   if (imeNativeBtn) imeNativeBtn.addEventListener("click", async () => {
-    try {
-      const kw = payload(await evalScript('PSL_Prompt("搜索图层（系统输入框）","' + esc(searchTerm) + '")'));
-      if (kw === "") { toast("已取消"); return; }      // prompt 返回 null 时宿主给的是空串
-      searchInput.value = kw;
-      searchTerm = kw;
-      closeSettings();
-      renderGrid();
-    } catch (e) {
-      toast("系统输入框不可用：" + e.message, true);
-    }
+    closeSettings();
+    await promptNativeFor("search");
   });
 
   // 排序：3 个 key 互斥（点谁亮谁）+ 方向按钮切换 asc/desc

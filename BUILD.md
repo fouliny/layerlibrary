@@ -210,6 +210,20 @@ ExtendScript 的全局环境在 PS 进程内**一直存活**，重开面板不�
 
 ## 9. 已知的坑（踩过的，别再踩）
 
+### 9.0 面板输入法：不要在 CSS/JS 里修，走宿主原生输入
+CEP(CEF) 在 Windows 上会**永久性**丢失输入法上下文：英文、空格正常，中文不出字，拼音候选框也不弹。实测结论（v32.3.5→v32.3.9 共五版验证）：
+
+- 换新 input 节点（`cloneNode` 替换）、显式 `blur()`+`focus()`、`composition` 守卫、`document.hasFocus()` 轮询、吞键检测后重建输入框 —— **全部无效**；
+- `location.reload()` 重载整个面板 —— **也无效**（只重建页面，重建不了 Chromium 那层 IME/TSF 绑定，问题在窗口级）；
+- 唯一 100% 可靠通道：宿主 ExtendScript 的 `prompt()`（`PSL_Prompt`），它弹的是 PS 自己的窗口，走 Windows 原生输入法。
+
+所以当前实现（**不要退回 HTML 输入框**）：
+- `askText()` 优先 `await nativeInput()`（→ `PSL_Prompt`），宿主不可用/演示模式才回退面板弹窗；重命名图层、新建分类、重命名分类、素材改名全走这条。
+- 搜索框：**双击**=原生输入框；吞键检测（`watchHungKey`）发现按键被吞时直接 `promptNativeFor("search")`，不再尝试修 DOM。
+- 设置里「系统输入框」按钮 = `promptNativeFor("search")`；「重载面板」仅用于面板显示异常，对输入法无效。
+- 返回值约定：`PSL_Prompt` 返回 `"OK:"+内容`，取消返回 `"OK:"`（空串）；`nativeInput()` 把 `null` 归一为"不可用"、`""` 归一为"取消"。
+- 新增任何需要中文文本输入的 UI，请直接调 `nativeInput(title, def)`，不要再做 HTML 输入框。
+
 ### 9.1 localStorage 配额
 `saveState()` 原来空 catch，写满会静默丢数据。现为：失败 → `_slimItem` 精简（丢 size 等非必要字段）重试 → 仍失败才 toast。改状态结构时注意别把大字段塞进每一条。
 
