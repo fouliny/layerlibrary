@@ -926,3 +926,66 @@ input[type="range"]::-webkit-slider-thumb {
   /* 下拉隐藏后，旧版 CEP 的 margin 兜底不再需要给它右侧的元素加左边距 */
   .no-flex-gap .toolbar .dropdown + * { margin-left: 0; }
 }
+
+/* ============================================================
+   32.3.15 新增：全库搜索开关、多选操作条、批量分类选择
+   ============================================================ */
+/* 搜索框右侧的「全库」开关：不占额外一行，窄面板也不换行 */
+.search input { padding-right: 46px; }
+.search-all {
+  position: absolute; right: 4px; top: 50%;
+  transform: translateY(-50%);
+  height: 20px; padding: 0 7px;
+  font-size: 10px; font-weight: 700; line-height: 18px;
+  color: var(--text-dim);
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.search-all:hover { color: var(--text); border-color: var(--border-2); }
+.search-all.active {
+  color: #fff; background: var(--accent);
+  border-color: transparent;
+}
+
+/* 多选操作条：贴在内容区顶部，选中项出现时才占位 */
+.sel-bar {
+  display: flex; align-items: center; gap: 8px;
+  margin: -2px 0 8px;
+  padding: 6px 8px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.sel-count { font-size: 11px; font-weight: 700; color: var(--text); white-space: nowrap; }
+.sel-acts { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; flex-wrap: wrap; }
+.sel-acts .btn-flat.sm { height: 22px; padding: 0 8px; font-size: 11px; }
+.sel-acts .sel-danger { color: #ff8a80; }
+.sel-acts .sel-danger:hover { color: #fff; background: #c0392b; }
+
+/* 选中态：卡片描边 + 右上角勾 */
+.card.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+.card.selected::after {
+  content: "\2713";
+  position: absolute; left: 4px; top: 4px;
+  width: 16px; height: 16px; line-height: 16px;
+  text-align: center; font-size: 11px; font-weight: 700;
+  color: #fff; background: var(--accent); border-radius: 50%;
+  z-index: 3;
+}
+
+/* 批量移动的分类选择列表 */
+.pick-list {
+  max-height: 220px; overflow-y: auto;
+  margin: 2px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.pick-item {
+  padding: 7px 10px; font-size: 12px; cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+.pick-item:last-child { border-bottom: none; }
+.pick-item:hover { background: var(--card-hover); }

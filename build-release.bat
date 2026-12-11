@@ -9,10 +9,22 @@ echo.
 
 if not exist releases mkdir releases
 
-REM ---- Read script version from hostscript.jsx (supports 32 / 32.1 / 32.1.1) ----
-for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path 'JSX\hostscript.jsx' -Pattern 'PSL_SCRIPT_VERSION[^0-9]*(\d+(?:\.\d+)*)' | Select-Object -First 1).Matches[0].Groups[1].Value"') do set VER=%%v
-if "%VER%"=="" set VER=0
-echo Version detected: %VER%
+REM ---- Version comes from version.json only (single source of truth) ----
+REM scripts\check-version.ps1 fails the build if main.js / hostscript.jsx /
+REM manifest.xml disagree with version.json, so a half-bumped release can't ship.
+for /f %%v in ('powershell -NoProfile -Command "(Get-Content -Raw version.json | ConvertFrom-Json).version"') do set VER=%%v
+if "%VER%"=="" (
+    echo     Cannot read version.json
+    pause
+    exit /b 1
+)
+echo Version: %VER%
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-version.ps1
+if errorlevel 1 (
+    echo     Version mismatch - fix with scripts\bump-version.ps1 first.
+    pause
+    exit /b 1
+)
 echo.
 
 REM ---- Zip the plugin (all runtime files + deploy bat, exclude this script) ----

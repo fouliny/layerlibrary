@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.14";
+var PSL_SCRIPT_VERSION = "32.3.15";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -1844,8 +1844,90 @@ function PSL_TrashAsset(root, file, thumb) {
     }
 }
 
-function PSL_MoveAsset(src, newDir) {
+// ------------------------------------------------------------
+// 批量操作（32.3.15）：一次 evalScript 处理 N 条，多选后不再几十次跨进程往返
+// 入参 spec：每行一条 "file|thumb"（Windows/macOS 路径都不允许 | 和换行）
+// 返回同序每行 "file|thumb|新psd|新缩略图|指纹"；单条失败写 "file|ERR|原因"
+// ------------------------------------------------------------
+function PSL_MoveAssets(destDir, spec) {
+    var out = [];
     try {
+        var lines = String(spec || "").split("\n");
+        for (var i = 0; i < lines.length; i++) {
+            if (!lines[i]) continue;
+            var f = String(lines[i]).split("|");
+            var oldFile = f[0] || "", oldThumb = f[1] || "";
+            if (!oldFile) continue;
+            var r = PSL_MoveAssetWithThumb(oldFile, oldThumb, destDir);
+            if (r.indexOf("OK:") === 0) {
+                var s = r.substring(3).split(":::");
+                out.push(oldFile + "|" + oldThumb + "|" + (s[0] || "") + "|" + (s[1] || "") + "|" + (s[2] || ""));
+            } else {
+                out.push(oldFile + "|ERR|" + r.replace(/\|/g, " "));
+            }
+        }
+        return "OK:" + out.join("\n");
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_TrashAssets(root, spec) {
+    var out = [];
+    try {
+        var lines = String(spec || "").split("\n");
+        for (var i = 0; i < lines.length; i++) {
+            if (!lines[i]) continue;
+            var f = String(lines[i]).split("|");
+            var oldFile = f[0] || "", oldThumb = f[1] || "";
+            if (!oldFile) continue;
+            var r = PSL_TrashAsset(root, oldFile, oldThumb);
+            if (r.indexOf("OK:") === 0) {
+                var s = r.substring(3).split(":::");
+                out.push(oldFile + "|" + oldThumb + "|" + (s[0] || "") + "|" + (s[1] || "") + "|" + (s[2] || ""));
+            } else {
+                out.push(oldFile + "|ERR|" + r.replace(/\|/g, " "));
+            }
+        }
+        return "OK:" + out.join("\n");
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_DeleteAssets(spec) {
+    var n = 0, bad = 0;
+    try {
+        var lines = String(spec || "").split("\n");
+        for (var i = 0; i < lines.length; i++) {
+            if (!lines[i]) continue;
+            var f = String(lines[i]).split("|");
+            if (!f[0]) continue;
+            var r = PSL_DeleteAsset(f[0], f[1] || "");
+            if (r.indexOf("OK") === 0) n++; else bad++;
+        }
+        return "OK:" + n + ":::" + bad;
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_SetStarredBatch(spec, star) {
+    var ok = 0, bad = 0;
+    try {
+        var list = String(spec || "").split("|");
+        for (var i = 0; i < list.length; i++) {
+            if (!list[i]) continue;
+            var r = PSL_SetStarred(list[i], star);
+            if (r.indexOf("ERR") === 0) bad++; else ok++;
+        }
+        return "OK:" + ok + ":::" + bad;
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_MoveAsset(src, newDir) {    try {
         var s = new File(_pslNorm(src));
         if (!s.exists) return "ERR:NO_FILE";
 

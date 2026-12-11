@@ -72,6 +72,7 @@
         <div class="search">
           <svg class="search-ico" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M21 21l-4.3-4.3M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z"/></svg>
           <input type="text" id="searchInput" placeholder="搜索图层…" />
+          <button class="search-all" id="searchAll" type="button" title="搜索整个素材库">全库</button>
         </div>
         <button class="btn-ico" id="settingsBtn" type="button" title="设置">
           <svg viewBox="0 0 24 24" width="15" height="15">
@@ -96,6 +97,16 @@
       <div class="content-head">
         <span class="ch-title" id="currentCatName">未分类</span>
         <span class="ch-count" id="itemCount">0</span>
+      </div>
+      <!-- 多选操作条：有选中项时出现（Ctrl/⌘/Shift + 点击卡片进入多选） -->
+      <div class="sel-bar" id="selBar" hidden>
+        <span class="sel-count" id="selCount">已选 0 项</span>
+        <div class="sel-acts">
+          <button class="btn-flat sm" id="selMove" type="button">移动</button>
+          <button class="btn-flat sm" id="selStar" type="button">置顶</button>
+          <button class="btn-flat sm sel-danger" id="selDelete" type="button">移入回收站</button>
+        </div>
+        <button class="btn-ico sm" id="selClear" type="button" title="取消选择">✕</button>
       </div>
       <div class="grid" id="grid"></div>
       <div class="empty" id="emptyState">
@@ -241,6 +252,17 @@
       <div class="field">
         <label>缩略图大小 <span class="val" id="setSizeVal">120 px</span></label>
         <input type="range" id="setSize" min="80" max="260" step="4" />
+      </div>
+
+      <div class="field">
+        <label>回收站自动清理</label>
+        <select id="setTrashDays">
+          <option value="0">不自动清理</option>
+          <option value="7">超过 7 天</option>
+          <option value="30">超过 30 天</option>
+          <option value="90">超过 90 天</option>
+        </select>
+        <div class="hint" id="trashSizeText"></div>
       </div>
 
       <div class="field">

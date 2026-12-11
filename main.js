@@ -69,7 +69,7 @@
 
   /* ---------- 状态 ---------- */
   let state = { categories: [], items: [], trash: [] };
-  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "" };
+  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", globalSearch: false, trashDays: 0 };
   // 磁盘扫描索引：{ "C:/.../foo.psd": "1735000000000:12345", ... }  用于增量扫描
   // 只存指纹（mtime+size），不存其它元数据，体积很小（~50 字节/素材）
   let scanIndex = {};
@@ -312,6 +312,16 @@
   function assetRoot() {
     return String(settings.assetDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
   }
+  // 网络路径（UNC / smb / 已挂载的网络盘卷）判断：
+  // 这类路径上任何一次 stat 都可能几百毫秒起，绝不能同步阻塞面板线程
+  function isNetPath(p) {
+    const s = String(p == null ? "" : p).replace(/\\/g, "/");
+    if (!s) return false;
+    if (s.indexOf("//") === 0) return true;                 // \\服务器\共享
+    if (/^smb:/i.test(s)) return true;
+    if (/^\/(Volumes|net|Network)\//i.test(s)) return true; // Mac 挂载点
+    return false;
+  }
   function catOf(catId) {
     return state.categories.find((c) => c.id === catId) ||
            state.categories.find(isDefaultCat) || null;
@@ -444,7 +454,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.14";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.15";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -753,8 +763,7 @@
         cards[i].remove();
         // ⚠ 节点缓存按"视图签名"存的，这里改了 DOM 就等于让缓存与签名对不上：
         //   不清理的话，删完再还原（签名变回原样）会命中缺一张卡的旧节点。
-        _viewCache.clear();
-        _gridCacheKey = "";
+        cacheClearAll();
         return true;
       }
     }
@@ -765,7 +774,13 @@
   function syncCountsAfterRemove() {
     try {
       const n = grid.querySelectorAll(".card").length;
-      itemCount.textContent = n;
+      if (filterCat === TRASH_VIEW) {
+        let bytes = 0;
+        for (const t of state.trash) bytes += Number(t.size) || 0;
+        itemCount.textContent = n + " 项 · " + fmtSize(bytes);
+      } else {
+        itemCount.textContent = n;
+      }
       if (!n) { renderAll(); return; }          // 删空了 → 交给完整渲染去显示空状态
       emptyState.style.display = "none";
     } catch (e) { renderAll(); }
@@ -1259,6 +1274,8 @@
     filterCat = id;
     settings.lastFilter = id;
     saveSettings();
+    // 换分类/进回收站时清空多选，避免把上一屏的选中项带过去
+    if (typeof clearSelection === "function") clearSelection();
     // 立即用缓存渲染（已扫过的分类或特殊视图直接命中）
     renderAll();
     // 切到具体未扫过的分类 → 后台按需扫
@@ -1346,26 +1363,158 @@
     return lazyObserver;
   }
 
-  // 缺缩略图 psd 的后台补生成：逐个调 PSL_EnsureThumb（PS 一次只开一个文档），
-  // 间隔节流不打扰用户做图；生成成功后把该卡片换成真缩略图并写回本地状态。
-  // 覆盖老素材与远程同步缺图的素材；入队即标记，本次会话失败不重复重试。
-  const THUMB_GEN_GAP = 1000;      // 相邻两次生成的最小间隔（ms）
+  // 缺缩略图 psd 的后台补生成（32.3.15 起优先走 Node，不碰 PS）
+  // ① 先读 PSD 文件头里内嵌的缩略图（8BIM 资源 1033/1036，默认「最大化兼容性」保存的 PSD 都有）：
+  //    只读几十字节的头 + 一小段 JPEG，约 5~10ms，完全不打开文档、不抢 PS 主线程。
+  // ② 只有没内嵌缩略图的 PSD 才回落到 PSL_EnsureThumb（开文档、合并、裁剪，几百毫秒）。
+  //    老链路对上百个素材就是几分钟的窗口闪烁，现在绝大多数素材一次都不会碰 PS。
+  const THUMB_GEN_GAP = 1000;      // PS 回落链路：相邻两次生成的最小间隔（ms）
   let _genQueue = [];
   let _genBusy = false;
+
+  // PSD 配套缩略图命名（须与 hostscript 的 PSL_EnsureThumb / _pslFindThumb 一致）：
+  //   X.psd → X_t.png；X_<时间戳>.psd → X_t_<时间戳>.png
+  function thumbPathFor(file) {
+    const p = String(file == null ? "" : file).replace(/\\/g, "/");
+    const slash = p.lastIndexOf("/");
+    const dot = p.lastIndexOf(".");
+    const stem = dot > slash ? p.slice(0, dot) : p;
+    const dir = stem.slice(0, stem.lastIndexOf("/") + 1);
+    const base = stem.slice(stem.lastIndexOf("/") + 1);
+    const m = /^(.+)_(\d+)$/.exec(base);
+    return m ? dir + m[1] + "_t_" + m[2] + ".png" : stem + "_t.png";
+  }
+
+  // 从 PSD 二进制里取内嵌缩略图；读不到返回 null（不是 PSD / 没内嵌 / 格式不认识）
+  function readPsdEmbeddedThumb(file) {
+    if (!NODEIO || !NODEIO.fs) return null;
+    const fs = NODEIO.fs;
+    let fd = null;
+    try {
+      fd = fs.openSync(file, "r");
+      const head = Buffer.alloc(26);
+      if (fs.readSync(fd, head, 0, 26, 0) < 26) return null;
+      if (head.toString("ascii", 0, 4) !== "8BPS") return null;   // PSD/PSB 文件签名
+      const four = Buffer.alloc(4);
+      // 跳过「颜色模式数据」区：26 字节头 + 4 字节长度 + 数据
+      fs.readSync(fd, four, 0, 4, 26);
+      let off = 30 + four.readUInt32BE(0);
+      // 「图像资源」区起点
+      fs.readSync(fd, four, 0, 4, off);
+      const irLen = four.readUInt32BE(0);
+      const irEnd = off + 4 + irLen;
+      off += 4;
+      const idb = Buffer.alloc(2), nlen = Buffer.alloc(1), szb = Buffer.alloc(4);
+      while (off + 12 <= irEnd) {
+        // 不校验资源块签名：Photoshop 会写少量 "MeSa" 签名的块，按 8BIM 严格判断会提前中断
+        fs.readSync(fd, idb, 0, 2, off + 4);
+        const id = idb.readUInt16BE(0);
+        fs.readSync(fd, nlen, 0, 1, off + 6);
+        let p = off + 6 + 1 + nlen[0];
+        if ((nlen[0] + 1) % 2) p += 1;                             // Pascal 串按偶数对齐
+        fs.readSync(fd, szb, 0, 4, p);
+        const size = szb.readUInt32BE(0);
+        const dataStart = p + 4;
+        if (dataStart + size > irEnd + 2) return null;             // 越界说明块结构坏了，放弃
+        if ((id === 1033 || id === 1036) && size > 68 && size < 2 * 1024 * 1024) {
+          // 缩略图资源前 28 字节是（format/width/height/widthBytes/totalSize/
+          // compressedSize/bitsPerPixel/planes）头，之后才是图像数据（多为 JPEG）
+          const body = size - 28;
+          const buf = Buffer.alloc(body);
+          fs.readSync(fd, buf, 0, body, dataStart + 28);
+          if (buf[0] === 0xFF && buf[1] === 0xD8) return { buf: buf, mime: "image/jpeg" };
+          if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E) return { buf: buf, mime: "image/png" };
+          return null;
+        }
+        off = dataStart + size + (size % 2);
+      }
+      return null;
+    } catch (e) {
+      return null;
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch (e2) {} }
+    }
+  }
+
+  // JPEG/PNG 字节 → 120px 内的 PNG data URL（卡片缩略图统一 PNG，与 _t.png 命名一致）
+  function bufToThumbPng(buf, mime) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      try {
+        const img = new Image();
+        img.onload = function () {
+          try {
+            const m = Math.max(img.width, img.height) || 1;
+            const s = Math.min(1, 120 / m);
+            const c = document.createElement("canvas");
+            c.width = Math.max(1, Math.round(img.width * s));
+            c.height = Math.max(1, Math.round(img.height * s));
+            c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+            done(c.toDataURL("image/png"));
+          } catch (e) { done(""); }
+        };
+        img.onerror = function () { done(""); };
+        img.src = "data:" + mime + ";base64," + buf.toString("base64");
+      } catch (e) { done(""); }
+    });
+  }
+
+  // 用 Node 给一个 psd 补缩略图（成功返回 png 路径，失败返回 ""）
+  function nodeEnsureThumb(it) {
+    return new Promise((resolve) => {
+      try {
+        if (!NODEIO || !it.file || !/\.psd$/i.test(it.file)) return resolve("");
+        const target = thumbPathFor(it.file);
+        try { if (NODEIO.fs.existsSync(target)) return resolve(target); } catch (e0) {}
+        const emb = readPsdEmbeddedThumb(it.file);
+        if (!emb) return resolve("");
+        bufToThumbPng(emb.buf, emb.mime).then((dataUrl) => {
+          if (!dataUrl) return resolve("");
+          const b64 = String(dataUrl).split(",")[1] || "";
+          if (!b64) return resolve("");
+          try {
+            NODEIO.fs.writeFileSync(target, Buffer.from(b64, "base64"));
+            resolve(target);
+          } catch (e2) { resolve(""); }
+        }).catch(() => resolve(""));
+      } catch (e) { resolve(""); }
+    });
+  }
+
+  // 处理一条补图任务：先 Node（via=node，快），失败再回落 PS（via=ps，慢）
+  function genOne(it) {
+    // 网络盘素材：补图要么开网络 PSD（极慢），要么同步 stat 卡面板，直接跳过
+    if (isNetPath(it.file)) return Promise.resolve({ path: "", via: "node" });
+    return nodeEnsureThumb(it).then((p) => {
+      if (p) return { path: p, via: "node" };
+      return evalScript("PSL_EnsureThumb('" + esc(it.file) + "')").then((r) => {
+        return { path: r.indexOf("OK:") === 0 ? r.slice(3) : "", via: "ps" };
+      }).catch(() => ({ path: "", via: "ps" }));
+    });
+  }
+
+  function applyGeneratedThumb(it, path) {
+    it.thumb = path;
+    saveState();
+    scheduleIndexWrite();
+    const img = grid.querySelector('.card[data-id="' + it.id + '"] .card-thumb');
+    if (img) { img.dataset.fb = "1"; img.className = "card-thumb"; thumbLoad(img, fileUrl(it.thumb)); }
+  }
+
   function thumbGenNext() {
     if (_genBusy || !_genQueue.length) return;
     _genBusy = true;
     const it = _genQueue.shift();
-    evalScript("PSL_EnsureThumb('" + esc(it.file) + "')").then((r) => {
-      if (r.indexOf("OK:") === 0) {
-        it.thumb = r.slice(3);
-        saveState();
-        const img = grid.querySelector('.card[data-id="' + it.id + '"] .card-thumb');
-        if (img) { img.dataset.fb = "1"; thumbLoad(img, fileUrl(it.thumb)); }
-      }
-    }).catch(() => { /* 生成失败不阻塞主流程 */ }).then(() => {
+    genOne(it).then((r) => {
+      if (r.path) applyGeneratedThumb(it, r.path);
       _genBusy = false;
-      setTimeout(thumbGenNext, THUMB_GEN_GAP);
+      if (!_genQueue.length) return;
+      // Node 链路纯本地读，几乎瞬时；回落 PS 的那一条要等 1 秒，别打断用户做图
+      setTimeout(thumbGenNext, r.via === "ps" ? THUMB_GEN_GAP : 20);
+    }).catch(() => {
+      _genBusy = false;
+      if (_genQueue.length) setTimeout(thumbGenNext, 200);
     });
   }
   function ensureThumbs(items) {
@@ -1396,13 +1545,15 @@
     const term = searchTerm.trim().toLowerCase();
     const isTrash = filterCat === TRASH_VIEW;
     const isWelcome = filterCat === "";   // 欢迎界面：无上次分类时显示
+    // 全库搜索：开着「全库」且有搜索词时，不受当前分类限制
+    const isGlobal = !isTrash && !isWelcome && !!settings.globalSearch && !!term;
 
     // 分类 id→对象 缓存：搜索过滤/卡片渲染里不再反复 find（O(N×C) → O(N)）
     const catById = {};
     for (const c of state.categories) catById[c.id] = c;
 
     let items = isTrash ? state.trash.slice() : state.items.slice();
-    if (!isTrash && !isWelcome) {
+    if (!isTrash && !isWelcome && !isGlobal) {
       items = items.filter((i) => i.categoryId === filterCat);
     }
     if (term) {
@@ -1441,7 +1592,7 @@
       }
       return cmp * sign;
     });
-    return { items: items, isTrash: isTrash, isWelcome: isWelcome, catById: catById };
+    return { items: items, isTrash: isTrash, isWelcome: isWelcome, catById: catById, isGlobal: isGlobal };
   }
 
   /* 视图缓存（32.3.0）
@@ -1452,14 +1603,37 @@
      签名里带上 starred / missing / name / thumb，任何卡片内容变化都会自动失效重建。 */
   const _viewCache = new Map();
   const VIEW_CACHE_MAX = 4;
+  // 32.3.15：缓存上限从"几个视图"改成"累计多少张卡片"。
+  // 只按视图数封顶时，4 个大分类（每个几百张）会让几万个 DOM 节点常驻内存，
+  // PS 开一整天不下来；按卡片数封顶后，小分类照样秒切，大分类不占内存。
+  const VIEW_CACHE_MAX_CARDS = 800;
+  let _viewCacheCards = 0;
   let _gridCacheKey = "";
-  function viewSignature(items, isTrash) {
+  function cacheStoreView(key, nodes) {
+    _viewCache.set(key, nodes);
+    _viewCacheCards += nodes.length;
+    while ((_viewCache.size > VIEW_CACHE_MAX || _viewCacheCards > VIEW_CACHE_MAX_CARDS) && _viewCache.size > 1) {
+      const oldest = _viewCache.keys().next().value;
+      if (oldest === key) break;                 // 别把刚存的自己淘汰掉
+      const gone = _viewCache.get(oldest) || [];
+      _viewCacheCards -= gone.length;
+      _viewCache.delete(oldest);
+    }
+  }
+  function cacheClearAll() {
+    _viewCache.clear();
+    _viewCacheCards = 0;
+    _gridCacheKey = "";
+  }
+  function viewSignature(items, isTrash, isGlobal, catById) {
     const parts = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      parts.push(it.id + "\u0002" + (it.starred ? 1 : 0) + (missingIds.has(it.id) ? 1 : 0) + "\u0002" + it.name + "\u0002" + (it.thumb || ""));
+      // 全库搜索时卡片上多显示一行分类名，分类改名也要让缓存失效
+      const cn = isGlobal ? "\u0002" + (((catById || {})[it.categoryId] || {}).name || "") : "";
+      parts.push(it.id + "\u0002" + (it.starred ? 1 : 0) + (missingIds.has(it.id) ? 1 : 0) + "\u0002" + it.name + "\u0002" + (it.thumb || "") + cn);
     }
-    return (isTrash ? "T" : "A") + "|" + (settings.clickMode || "single") + "|" + parts.join("\u0001");
+    return (isTrash ? "T" : "A") + (isGlobal ? "G" : "") + "|" + (settings.clickMode || "single") + "|" + parts.join("\u0001");
   }
   // 复用节点时重新挂懒加载（原观察器在每次渲染前都会 disconnect）
   function reobserveLazy(lazy) {
@@ -1476,12 +1650,21 @@
     // 拖拽重排/置顶等场景传入 keepScroll：渲染完成后恢复滚动位置，避免视野跳到别处
     const prevScroll = keepScroll ? grid.scrollTop : 0;
     const v = computeSortedView();
-    const items = v.items, isTrash = v.isTrash, isWelcome = v.isWelcome, catById = v.catById;
+    const items = v.items, isTrash = v.isTrash, isWelcome = v.isWelcome, catById = v.catById, isGlobal = v.isGlobal;
 
     currentCatName.textContent = isTrash ? "回收站"
       : isWelcome ? "欢迎使用"
+      : isGlobal ? "全库搜索"
       : (catById[filterCat] || {}).name || "图层";
-    itemCount.textContent = items.length;
+    if (isTrash) {
+      // 回收站头部顺带显示占用体积，方便判断该不该清
+      let bytes = 0;
+      for (let i = 0; i < items.length; i++) bytes += Number(items[i].size) || 0;
+      itemCount.textContent = items.length + " 项 · " + fmtSize(bytes);
+    } else {
+      itemCount.textContent = items.length;
+    }
+    pruneSelection(items);
 
     // 回收站视图：底部按钮变身「清空回收站」（红色）；普通视图：恢复为「添加入库」
     // 只在模式变化时重写 innerHTML（每次渲染都重写会无谓触发 DOM 重建）
@@ -1499,16 +1682,13 @@
       }
     }
 
-    const sig = viewSignature(items, isTrash);
+    const sig = viewSignature(items, isTrash, isGlobal, catById);
 
     // 先把当前视图的节点存档（不销毁），切回来直接复用
     if (_gridCacheKey && grid.childNodes.length) {
-      _viewCache.set(_gridCacheKey, Array.prototype.slice.call(grid.childNodes));
-      while (_viewCache.size > VIEW_CACHE_MAX) {
-        const oldest = _viewCache.keys().next().value;
-        if (oldest === _gridCacheKey) break;      // 别把刚存的自己淘汰掉
-        _viewCache.delete(oldest);
-      }
+      const arch = Array.prototype.slice.call(grid.childNodes);
+      // 单个视图就超过总预算（几百张的大分类）：不缓存，免得一次吃光内存
+      if (arch.length <= VIEW_CACHE_MAX_CARDS) cacheStoreView(_gridCacheKey, arch);
     }
     const cachedNodes = (!isWelcome && items.length) ? _viewCache.get(sig) : null;
 
@@ -1531,13 +1711,16 @@
     if (isTrash) {
       emptyTitle.textContent = "回收站是空的";
       emptyHint.innerHTML = "删除的素材会先放到这里<br>可以随时还原回原来的分类";
+    } else if (isGlobal) {
+      emptyTitle.textContent = "没有匹配的素材";
+      emptyHint.innerHTML = "全库搜索没找到「" + escapeHtml(searchTerm.trim()) + "」<br>换个关键词，或关掉「全库」只搜当前分类";
     } else if (!isWelcome) {
       emptyTitle.textContent = "还没有保存的图层";
       emptyHint.innerHTML = "在 PS 中选中图层后点下方按钮收藏<br>也可以直接把图片文件拖进这里";
     }
 
     const single = settings.clickMode !== "double";
-    const o = { isTrash: isTrash, single: single, lazy: lazy, catById: catById };
+    const o = { isTrash: isTrash, single: single, lazy: lazy, catById: catById, showCat: isGlobal };
 
     if (cachedNodes) {
       // 命中缓存：直接复用节点，不重建、不重放入场动画
@@ -1570,6 +1753,8 @@
 
     // 动态计算列数：让卡片均分填满宽度，不留右侧空白
     recalcCols();
+    // 复用缓存节点时，多选状态要重新贴到 DOM 上
+    syncSelectionDom();
 
     // 延后校验当前视图素材是否还在磁盘上（防抖，避免频繁渲染时重复发桥接调用）
     scheduleVerify();
@@ -1578,19 +1763,248 @@
   }
   let _saveBtnMode = "";
 
+  /* ============================================================
+     多选（32.3.15）
+     Ctrl/⌘/Shift + 点击进入多选；一旦有选中项，单击卡片就是勾选（不会误插入）。
+     批量操作走宿主批量函数（一次桥接搬完/删完），不逐张往返。
+     ============================================================ */
+  const selection = new Set();
+  let selBar = null, selCountEl = null;      // 在 init 后按需取（HTML 里存在）
+
+  function fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+    return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
+  }
+  function updateSelBar() {
+    if (!selBar) selBar = document.getElementById("selBar");
+    if (!selCountEl) selCountEl = document.getElementById("selCount");
+    if (!selBar) return;
+    const n = selection.size;
+    selBar.hidden = n === 0;
+    if (selCountEl) selCountEl.textContent = "已选 " + n + " 项";
+  }
+  // 视图变化后清掉已经不在视图里的选中项，避免"选中了看不见的素材"
+  function pruneSelection(items) {
+    if (!selection.size) return;
+    const alive = new Set();
+    for (let i = 0; i < items.length; i++) alive.add(items[i].id);
+    let changed = false;
+    selection.forEach((id) => { if (!alive.has(id)) { selection.delete(id); changed = true; } });
+    if (changed) updateSelBar();
+  }
+  function syncSelectionDom() {
+    if (!grid) return;
+    const cards = grid.querySelectorAll(".card");
+    for (let i = 0; i < cards.length; i++) {
+      cards[i].classList.toggle("selected", selection.has(cards[i].dataset.id));
+    }
+    updateSelBar();
+  }
+  function toggleSelect(id, card) {
+    if (!id) return;
+    if (selection.has(id)) selection.delete(id); else selection.add(id);
+    if (card) card.classList.toggle("selected", selection.has(id));
+    updateSelBar();
+  }
+  function clearSelection() {
+    if (!selection.size) { updateSelBar(); return; }
+    selection.clear();
+    syncSelectionDom();
+  }
+
+  // 批量动作的分类选择弹窗（动态创建，避免为一个选择框往 HTML 里塞结构）
+  function askCategory(title) {
+    return new Promise((resolve) => {
+      const mask = document.createElement("div");
+      mask.className = "modal-mask";
+      const list = state.categories.map((c) =>
+        '<div class="pick-item" data-cat="' + escapeHtml(c.id) + '">' + escapeHtml(c.name) + '</div>').join("");
+      mask.innerHTML = '<div class="modal wide"><h3>' + escapeHtml(title) + '</h3>' +
+        '<div class="pick-list">' + list + '</div>' +
+        '<div class="modal-actions"><button class="btn-flat" data-act="cancel" type="button">取消</button></div></div>';
+      const done = (v) => { try { document.body.removeChild(mask); } catch (e) {} resolve(v); };
+      mask.addEventListener("click", (e) => {
+        if (e.target === mask) return done(null);
+        const it = e.target.closest(".pick-item");
+        if (it) return done(it.dataset.cat);
+        if (e.target.closest('[data-act="cancel"]')) return done(null);
+      });
+      document.body.appendChild(mask);
+      const first = mask.querySelector(".pick-item");
+      if (first) first.focus && first.focus();
+    });
+  }
+
+  // 批量移动：优先一次宿主调用（PSL_MoveAssets），失败再逐张搬
+  async function batchMoveSelected() {
+    const ids = Array.from(selection);
+    if (!ids.length) return;
+    const catId = await askCategory("移动 " + ids.length + " 项到分类");
+    if (!catId) return;
+    const c = state.categories.find((x) => x.id === catId);
+    const items = state.items.filter((i) => selection.has(i.id) && i.categoryId !== catId);
+    const skipped = ids.length - items.length;
+
+    if (items.length && !MOCK && hostReady) {
+      const spec = items.map((i) => (i.file || "") + "|" + (i.thumb || "")).join("\n");
+      let parsed = null;
+      try {
+        parsed = String(payload(await evalScript(
+          'PSL_MoveAssets("' + esc(catPath(catId)) + '","' + esc(spec) + '")', 60000
+        ))).split("\n");
+      } catch (e) {
+        console.warn("[MuMu助手] PSL_MoveAssets 不可用，逐张搬移：", e && e.message);
+      }
+      if (parsed) {
+        for (let i = 0; i < items.length && i < parsed.length; i++) {
+          const f = String(parsed[i] || "").split("|");
+          if (f[1] === "ERR" || !f[2]) continue;      // 这一条搬失败：保持原分类
+          const it = items[i];
+          delete scanIndex[it.file];
+          if (f[4]) scanIndex[f[2]] = f[4];
+          it.file = f[2];
+          if (f[3]) it.thumb = f[3]; else delete it.thumb;
+          delete it._thumb;
+          it.id = it.file;
+          it.categoryId = catId;
+        }
+        // 宿主失败的条目回落到逐张搬（保证最终一致）
+        for (const it of items) {
+          if (it.categoryId !== catId && it.file) {
+            try {
+              const ok = await moveItemFiles(it, catPath(catId));
+              if (ok) it.categoryId = catId;
+            } catch (e2) {}
+          }
+        }
+      } else {
+        for (const it of items) {
+          try {
+            if (await moveItemFiles(it, catPath(catId))) it.categoryId = catId;
+          } catch (e3) {}
+        }
+      }
+    }
+
+    const movedCount = items.filter((i) => i.categoryId === catId).length;
+    clearSelection();
+    saveState();
+    scheduleIndexWrite();
+    renderAll();
+    toast("已移动 " + movedCount + " 项到「" + (c ? c.name : DEFAULT_CAT_NAME) + "」" +
+          (skipped ? "（" + skipped + " 项本来就在该分类）" : "") +
+          (movedCount < items.length ? "（" + (items.length - movedCount) + " 项搬运失败，仍在原分类）" : ""));
+    if (!MOCK && hostReady) runBackgroundSync({ silent: true });
+  }
+
+  // 批量加星 / 取消置顶
+  async function batchStarSelected() {
+    const items = state.items.filter((i) => selection.has(i.id));
+    if (!items.length) return;
+    const on = items.some((i) => !i.starred) ? 1 : 0;   // 有没点亮的就全点亮，否则全取消
+    items.forEach((i) => { i.starred = on; });
+    if (!MOCK && hostReady) {
+      const spec = items.map((i) => i.file || "").join("|");
+      try { await evalScript('PSL_SetStarredBatch("' + esc(spec) + '",' + on + ')', 30000); }
+      catch (e) { console.warn("[MuMu助手] 批量加星写入失败：", e && e.message); }
+    }
+    saveState();
+    scheduleIndexWrite();
+    clearSelection();
+    renderGrid(true);
+    toast(on ? "已置顶 " + items.length + " 项" : "已取消置顶 " + items.length + " 项");
+  }
+
+  // 批量移入回收站
+  async function batchTrashSelected() {
+    const ids = Array.from(selection);
+    const targets = state.items.filter((i) => selection.has(i.id));
+    if (!targets.length) return;
+    const ok = await askConfirm("移入回收站", targets.length + " 个素材会移入回收站，可以随时还原。");
+    if (!ok) return;
+
+    // 先一次性把文件搬进回收站（PSL_TrashAssets 内部循环，只有一次跨进程往返）
+    const moved = {};       // 旧路径 → {file, thumb}
+    if (!MOCK && hostReady) {
+      const spec = targets.map((i) => (i.file || "") + "|" + (i.thumb || "")).join("\n");
+      try {
+        const lines = String(payload(await evalScript(
+          'PSL_TrashAssets("' + esc(assetRoot()) + '","' + esc(spec) + '")', 60000
+        ))).split("\n");
+        for (let i = 0; i < targets.length && i < lines.length; i++) {
+          const f = String(lines[i] || "").split("|");
+          if (f[1] === "ERR" || !f[2]) continue;
+          moved[targets[i].id] = { file: f[2], thumb: f[3] || "" };
+        }
+      } catch (e) {
+        console.warn("[MuMu助手] PSL_TrashAssets 不可用，逐张搬移：", e && e.message);
+      }
+    }
+
+    let n = 0;
+    for (const it of targets) {
+      const idx = state.items.findIndex((x) => x.id === it.id);
+      if (idx < 0) continue;
+      const cat = state.categories.find((c) => c.id === it.categoryId);
+      const rec = Object.assign({}, it, {
+        fromCatId: it.categoryId,
+        fromCatName: cat ? cat.name : DEFAULT_CAT_NAME,
+        deletedAt: Date.now()
+      });
+      if (moved[it.id]) {
+        delete scanIndex[it.file];
+        rec.file = moved[it.id].file;
+        if (moved[it.id].thumb) rec.thumb = moved[it.id].thumb; else delete rec.thumb;
+        rec.id = rec.file;
+        delete rec._thumb;
+      } else if (!MOCK && hostReady && it.file) {
+        try { await trashItemFiles(rec); } catch (e) {}
+      }
+      state.items.splice(idx, 1);
+      missingIds.delete(it.id);
+      state.trash.unshift(rec);
+      n++;
+    }
+    clearSelection();
+    saveState();
+    scheduleIndexWrite();
+    renderAll();
+    toast("已移入回收站 " + n + " 项（可还原）");
+    if (!MOCK && hostReady) runBackgroundSync({ silent: true });
+  }
+
+  function bindSelectionBar() {
+    selBar = document.getElementById("selBar");
+    if (!selBar) return;
+    const on = (id, fn) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+    };
+    on("selMove", () => { batchMoveSelected(); });
+    on("selStar", () => { batchStarSelected(); });
+    on("selDelete", () => { batchTrashSelected(); });
+    on("selClear", () => clearSelection());
+  }
+  bindSelectionBar();
+
+
   // 构建单张卡片（从 renderGrid 拆出，便于分批渲染）
   function buildCard(it, o) {
     const isTrash = o.isTrash, single = o.single, lazy = o.lazy;
     const missing = !isTrash && missingIds.has(it.id);
     const card = document.createElement("div");
-    card.className = "card" + (isTrash ? " card-trashed" : "") + (missing ? " card-missing" : "");
+    card.className = "card" + (isTrash ? " card-trashed" : "") + (missing ? " card-missing" : "") +
+                     (!isTrash && selection.has(it.id) ? " selected" : "");
     card.draggable = !isTrash && !missing;
     card.dataset.id = it.id;
     card.title = isTrash
       ? "已删除 · 点「还原」放回原分类 · 右键可彻底删除"
       : missing
         ? "素材文件已删除（在资源管理器里删了）· 右键「移出库」清理记录"
-        : (single ? "单击插入到画布" : "双击插入到画布") + " · 右键更多操作 · 拖动可归类";
+        : (single ? "单击插入到画布" : "双击插入到画布") + " · Ctrl+点击多选 · 右键更多操作 · 拖动可归类";
     const thumb = thumbFor(it);
     const bd = BADGES[it.kind];
     const starBtn = (isTrash || missing)
@@ -1604,7 +2018,8 @@
       : missing
         ? '<span class="card-badge b-miss" title="素材文件已被手动删除（在资源管理器里删了）">缺</span>'
         : (bd ? '<span class="card-badge ' + bd[0] + '" title="' + bd[2] + '">' + bd[1] + '</span>' : "");
-    const sub = isTrash ? "原属：" + (it.fromCatName || DEFAULT_CAT_NAME) : "";
+    const sub = isTrash ? "原属：" + (it.fromCatName || DEFAULT_CAT_NAME)
+      : (o.showCat ? "分类：" + (((o.catById || {})[it.categoryId] || {}).name || DEFAULT_CAT_NAME) : "");
     const missingOverlay = missing
       ? '<div class="card-missing-ov">⚠ 文件已删除</div>' : "";
     card.innerHTML =
@@ -1618,6 +2033,7 @@
       '<div class="card-meta">' +
         '<div class="card-name" title="' + escapeHtml(it.name) + '">' + escapeHtml(it.name) + '</div>' +
         (isTrash ? '<div class="card-cat" title="' + escapeHtml(sub) + '">' + escapeHtml(sub) + '</div>' : "") +
+        (!isTrash && sub ? '<div class="card-cat" title="' + escapeHtml(sub) + '">' + escapeHtml(sub) + '</div>' : "") +
       '</div>';
 
     const img = card.querySelector(".card-thumb");
@@ -1684,14 +2100,20 @@
       });
     }
 
-    if (single) {
-      // 单击直插（拖拽刚结束的那一下不算）
-      card.addEventListener("click", (e) => {
-        if (e.target.closest(".card-menu")) return;
-        if (suppressClick) return;
-        insertItem(it);
-      });
-    } else {
+    // 多选：Ctrl/⌘/Shift + 点击 勾选；已有选中项时单击也是勾选（避免误插入）
+    card.addEventListener("click", (e) => {
+      if (e.target.closest(".card-menu") || e.target.closest(".card-star")) return;
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        toggleSelect(it.id, card);
+        return;
+      }
+      if (selection.size) { toggleSelect(it.id, card); return; }
+      if (!single) return;                  // 双击模式：单击不插入
+      if (suppressClick) return;
+      insertItem(it);
+    });
+    if (!single) {
       card.addEventListener("dblclick", (e) => {
         if (e.target.closest(".card-menu") || e.target.closest(".card-name")) return;
         insertItem(it);
@@ -1924,13 +2346,56 @@
   };
 
   // 批量校验当前视图素材磁盘存在性；缺失的标灰并提示，可移出库
+  // 网络路径上的存在性校验：异步 stat + 并发上限 + 单文件超时
+  // 返回 flags 数组；视图已被切换（token 过期）时返回 null
+  function statFlagsAsync(checkable, token) {
+    return new Promise((resolve) => {
+      const out = new Array(checkable.length).fill("1");
+      let next = 0, running = 0, settledAll = false, aborted = false;
+      const CONCURRENCY = 8, TIMEOUT = 1500;
+      const finishAll = (v) => { if (!settledAll) { settledAll = true; resolve(v); } };
+      const step = () => {
+        if (aborted || settledAll) return;
+        if (next >= checkable.length && running === 0) { finishAll(out); return; }
+        while (running < CONCURRENCY && next < checkable.length) {
+          const i = next++;
+          running++;
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            out[i] = ok ? "1" : "0";
+            running--;
+            if (token !== _verifyToken) { aborted = true; finishAll(null); return; }  // 视图已切换，结果作废
+            step();
+          };
+          // 超时按"存在"处理：网络抖动不该把整屏素材标成已删除
+          const timer = setTimeout(() => finish(true), TIMEOUT);
+          try {
+            NODEIO.fs.stat(String(checkable[i].file || checkable[i].thumb), (err) => {
+              clearTimeout(timer);
+              finish(!err || err.code !== "ENOENT");
+            });
+          } catch (e) {
+            clearTimeout(timer);
+            finish(true);
+          }
+        }
+      };
+      step();
+    });
+  }
+
   async function verifyView() {
     if (MOCK || !hostReady) return;
     if (filterCat === "") return;   // 欢迎界面：无需校验
     const token = ++_verifyToken;
     const isTrash = filterCat === TRASH_VIEW;
+    // 全库搜索时视图里是"所有分类的命中项"，校验也必须覆盖全库，
+    // 否则搜出来的卡片永远不会被标记"文件已删除"
+    const globalSearch = !isTrash && settings.globalSearch && !!searchTerm.trim();
     let src = isTrash ? state.trash.slice() : state.items.slice();
-    if (!isTrash) {
+    if (!isTrash && !globalSearch) {
       src = src.filter((i) => i.categoryId === filterCat);
     }
     const checkable = src.filter((it) => it.file || it.thumb);
@@ -1938,8 +2403,14 @@
 
     // 分片校验：素材多时一次性传几千个路径，PS 主线程要长时间 stat 全库，
     // 打开面板/切分类会明显卡顿；每批 60 个 + 让出 30ms，PS 与面板都保持可响应
-    const flags = new Array(checkable.length).fill("1");
-    if (NODEIO) {
+    let flags = new Array(checkable.length).fill("1");
+    if (NODEIO && isNetPath(assetRoot())) {
+      // ⚠ 网络路径（\\服务器\共享、SMB 挂载）：existsSync 会卡住整个面板线程，
+      //    几百个素材就是几秒白屏。改成异步 stat + 并发 8 + 单文件 1.5s 超时；
+      //    超时按"存在"处理，宁可漏报一个缺失，也不要把可用素材标成已删除。
+      flags = await statFlagsAsync(checkable, token);
+      if (flags === null) return;                 // 视图已切换，结果作废
+    } else if (NODEIO) {
       // ⚠ Node 通道：本地 stat 整个视图（160 个素材约 1~3ms），PS 完全不参与。
       //    原来的桥接方式每 60 个素材就要一次 evalScript + 30ms 等待，
       //    切分类会让 PS 主线程闪卡，现在彻底消失。
@@ -3421,6 +3892,8 @@
   const setClick = $("#setClick");
   const setSize = $("#setSize");
   const setSizeVal = $("#setSizeVal");
+  const setTrashDays = $("#setTrashDays");
+  const trashSizeText = $("#trashSizeText");
   const themeGrid = $("#themeGrid");
   let setRemote = $("#setRemote"); // 同上：远程路径里常有中文目录名
   const remoteCheck = $("#remoteCheck");
@@ -3448,6 +3921,13 @@
     setSizeVal.textContent = setSize.value + " px";
     setRemote.value = settings.remotePath || "";
     setRemoteStatus("");
+    markGlobalSearch();
+    if (setTrashDays) setTrashDays.value = String(Number(settings.trashDays) || 0);
+    if (trashSizeText) {
+      let bytes = 0;
+      for (const t of state.trash) bytes += Number(t.size) || 0;
+      trashSizeText.textContent = "回收站当前 " + state.trash.length + " 项 · " + fmtSize(bytes);
+    }
     const verEl = $("#verText");
     if (verEl) {
       verEl.textContent = "MuMu助手 v" + REQUIRED_SCRIPT_VERSION +
@@ -3615,6 +4095,53 @@
     saveSettings();
     renderGrid();
   });
+
+  /* ---------- 回收站自动清理（32.3.15） ----------
+     按 deletedAt 判断（不用文件 mtime，拷贝/move 会改时间），只删 state 里登记过的条目，
+     不会碰用户手动丢进 _回收站 文件夹的文件。0 = 不自动清理（默认，删除不可逆，谨慎为先）。 */
+  async function purgeOldTrash(days) {
+    const d = Number(days) || 0;
+    if (d <= 0) return 0;
+    const cutoff = Date.now() - d * 86400000;
+    const old = state.trash.filter((t) => Number(t.deletedAt) > 0 && Number(t.deletedAt) < cutoff);
+    if (!old.length) return 0;
+    if (!MOCK && hostReady) {
+      const spec = old.map((t) => (t.file || "") + "|" + (t.thumb || "")).join("\n");
+      try { await evalScript('PSL_DeleteAssets("' + esc(spec) + '")', 60000); }
+      catch (e) { console.warn("[MuMu助手] 自动清理回收站失败：", e && e.message); return 0; }
+    }
+    const ids = new Set(old.map((t) => t.id));
+    old.forEach((t) => { if (t.file) delete scanIndex[t.file]; });
+    state.trash = state.trash.filter((t) => !ids.has(t.id));
+    saveState();
+    scheduleIndexWrite();
+    return old.length;
+  }
+
+  if (setTrashDays) {
+    setTrashDays.addEventListener("change", async () => {
+      const days = Number(setTrashDays.value) || 0;
+      if (days > 0) {
+        const ok = await askConfirm("开启自动清理",
+          "回收站里超过 " + days + " 天的素材会被永久删除（无法恢复）。以后每次打开面板自动执行。");
+        if (!ok) { setTrashDays.value = String(Number(settings.trashDays) || 0); return; }
+      }
+      settings.trashDays = days;
+      saveSettings();
+      if (days > 0) {
+        const n = await purgeOldTrash(days);
+        if (n > 0) {
+          renderGrid();
+          toast("已清理回收站 " + n + " 项（超过 " + days + " 天）");
+        }
+      }
+      if (trashSizeText) {
+        let bytes = 0;
+        for (const t of state.trash) bytes += Number(t.size) || 0;
+        trashSizeText.textContent = "回收站当前 " + state.trash.length + " 项 · " + fmtSize(bytes);
+      }
+    });
+  }
 
   // 缩略图尺寸：拖动实时预览，停下 400ms 后落盘
   let _sizeSaveTimer = null;
@@ -3997,20 +4524,50 @@
         "  } finally { $resp.Close() }",
         "  if ((Get-Item $zip).Length -lt 10000) { throw 'size' }",
         "} catch { $err = 'DOWNLOAD' }",
-        // ② 解压 + 校验
+        // ② 解压 + 校验（必需文件齐全且体积正常，防止半个包直接盖上去）
         "if (-not $err) {",
         "  try {",
         "    'STEP:EXTRACT' | Out-File $prg -Encoding ascii",
         "    if (Test-Path $ex) { Remove-Item $ex -Recurse -Force }",
         "    Expand-Archive -Path $zip -DestinationPath $ex -Force",
-        "    if (-not (Test-Path (Join-Path $ex 'CSXS/manifest.xml'))) { throw 'manifest' }",
+        "    foreach ($need in @('CSXS/manifest.xml','main.js','index.html','styles.css','JSX/hostscript.jsx')) {",
+        "      $np = Join-Path $ex $need",
+        "      if (-not (Test-Path $np)) { throw 'manifest' }",
+        "      if ((Get-Item $np).Length -lt 500) { throw 'manifest' }",
+        "    }",
         "  } catch { $err = 'EXTRACT' }",
         "}",
-        // ③ 覆盖安装
+        // ③ 备份 → 覆盖 → 校验 → 失败回滚（32.3.15）
+        //    以前直接 Copy-Item 覆盖运行中的扩展目录：复制到一半失败就是半新半旧、插件报废。
         "if (-not $err) {",
         "  try {",
         "    'STEP:INSTALL' | Out-File $prg -Encoding ascii",
-        "    Copy-Item (Join-Path $ex '*') $ext -Recurse -Force",
+        "    $bak = Join-Path $tmp 'bak'",
+        "    if (Test-Path $bak) { Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }",
+        "    if (Test-Path $ext) { Copy-Item (Join-Path $ext '*') $bak -Recurse -Force -ErrorAction SilentlyContinue }",
+        "    $copyOk = $true",
+        "    try { Copy-Item (Join-Path $ex '*') $ext -Recurse -Force -ErrorAction Stop } catch { $copyOk = $false }",
+        "    if ($copyOk) {",
+        "      foreach ($need in @('CSXS/manifest.xml','main.js','index.html','styles.css','JSX/hostscript.jsx')) {",
+        "        $np = Join-Path $ext $need",
+        "        if ((-not (Test-Path $np)) -or ((Get-Item $np).Length -lt 500)) { $copyOk = $false }",
+        "      }",
+        "    }",
+        "    if (-not $copyOk) {",
+        "      if (Test-Path $bak) { Copy-Item (Join-Path $bak '*') $ext -Recurse -Force -ErrorAction SilentlyContinue }",
+        "      throw 'COPY'",
+        "    }",
+        // 清掉上一版遗留的插件文件（只动 CSXS/JSX/images 三个插件目录，绝不碰 releases/.git）
+        "    foreach ($sub in @('CSXS','JSX','images')) {",
+        "      $na = Join-Path $ex $sub; $ob = Join-Path $ext $sub",
+        "      if ((Test-Path $na) -and (Test-Path $ob)) {",
+        "        Get-ChildItem $ob -Recurse -File | ForEach-Object {",
+        "          $rel = $_.FullName.Substring($ob.Length).TrimStart([char]92)",
+        "          if (-not (Test-Path (Join-Path $na $rel))) { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }",
+        "        }",
+        "      }",
+        "    }",
+        "    Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue",
         "  } catch { $err = 'COPY' }",
         "}",
         "if ($err) { ('ERR:' + $err) | Out-File $res -Encoding ascii } else { 'OK' | Out-File $res -Encoding ascii }",
@@ -4058,11 +4615,25 @@
         "  echo 'STEP:EXTRACT' > \"$PRG\"",
         "  rm -rf \"$EX\"",
         "  if ! unzip -q \"$ZIP\" -d \"$EX\" 2>/dev/null; then err='EXTRACT'; fi",
-        "  if [ ! -f \"$EX/CSXS/manifest.xml\" ]; then err='EXTRACT'; fi",
+        "  for f in CSXS/manifest.xml main.js index.html styles.css JSX/hostscript.jsx; do",
+        "    if [ ! -s \"$EX/$f\" ]; then err='EXTRACT'; fi",
+        "  done",
         "fi",
+        // 备份 → 覆盖 → 校验 → 失败回滚（与 Windows 版同构）
         "if [ -z \"$err\" ]; then",
         "  echo 'STEP:INSTALL' > \"$PRG\"",
-        "  if ! cp -R \"$EX\"/. \"$EXT\"/ 2>/dev/null; then err='COPY'; fi",
+        "  BK=\"$D/bak\"",
+        "  rm -rf \"$BK\"; mkdir -p \"$BK\"",
+        "  cp -R \"$EXT\"/. \"$BK\"/ 2>/dev/null",
+        "  if ! cp -R \"$EX\"/. \"$EXT\"/ 2>/dev/null; then",
+        "    cp -R \"$BK\"/. \"$EXT\"/ 2>/dev/null; err='COPY'",
+        "  fi",
+        "  if [ -z \"$err\" ]; then",
+        "    for f in CSXS/manifest.xml main.js index.html JSX/hostscript.jsx; do",
+        "      if [ ! -s \"$EXT/$f\" ]; then cp -R \"$BK\"/. \"$EXT\"/ 2>/dev/null; err='COPY'; fi",
+        "    done",
+        "  fi",
+        "  rm -rf \"$BK\"",
         "fi",
         "if [ -n \"$err\" ]; then echo \"ERR:$err\" > \"$RES\"; else echo 'OK' > \"$RES\"; fi",
         "rm -f \"$ZIP\"",
@@ -4131,10 +4702,15 @@
       const res = await pollUpdate();
       updateProgress.hidden = true;
       const m = String(res || "").replace(/^OK:/, "");
-      if (m === "OK") { toast("升级完成，请重启 PS 生效"); return; }
+      if (m === "OK") {
+        // 安装完成：面板自动重载即可用上新版（重载时 ensureHost 会按版本号重新加载宿主脚本）
+        toast("升级完成，正在重载面板…");
+        setTimeout(() => { try { location.reload(); } catch (e) {} }, 1200);
+        return;
+      }
       if (m === "ERR:DOWNLOAD") throw new Error("下载更新包失败（网络/代理问题），请稍后重试");
-      if (m === "ERR:EXTRACT") throw new Error("更新包解压失败，安装包可能损坏，请重新检查");
-      if (m === "ERR:COPY") throw new Error("覆盖插件文件失败（文件被占用？），请手动部署");
+      if (m === "ERR:EXTRACT") throw new Error("更新包解压失败（安装包损坏或文件不全），请重新检查");
+      if (m === "ERR:COPY") throw new Error("覆盖插件文件失败，已自动回滚到旧版本；请稍后重试或手动部署");
       if (m === "ERR:TIMEOUT") throw new Error("更新超时，请稍后重试");
       throw new Error("更新失败（" + (m || "未知原因") + "）");
     }
@@ -4374,6 +4950,26 @@
     el.addEventListener("dblclick", () => { promptNativeFor("search"); });
   }
 
+  // 「全库」开关：有搜索词时不再限制在当前分类，卡片上多显示一行分类名
+  function markGlobalSearch() {
+    const b = document.getElementById("searchAll");
+    if (b) {
+      b.classList.toggle("active", !!settings.globalSearch);
+      b.title = settings.globalSearch
+        ? "当前：搜索整个素材库（点击改回只搜当前分类）"
+        : "当前：只搜当前分类（点击改为搜索整个素材库）";
+    }
+  }
+  const searchAllBtn = document.getElementById("searchAll");
+  if (searchAllBtn) {
+    searchAllBtn.addEventListener("click", () => {
+      settings.globalSearch = !settings.globalSearch;
+      saveSettings();
+      markGlobalSearch();
+      renderGrid();
+    });
+  }
+
   bindSearchInput(searchInput);
   bindIme(setDir, "dir");        // 设置里两个文本框也要输中文路径
   bindIme(setRemote, "remote");
@@ -4549,6 +5145,7 @@
     setTimeout(function () { if (initLoadingEl) initLoadingEl.hidden = true; }, 20000);
 
     loadSettings();
+    markGlobalSearch();
     loadState();
     scanIndex = loadScanIndex();
     // 启动时把全部分类默认标记为"已扫"（因为 state.items 是上次完整结果）
@@ -4611,6 +5208,16 @@
           const aligned = await alignFromDiskIndex();
           if (aligned > 0) { saveState(); renderAll(); }
         } catch (e) { console.error("[MuMu助手] alignFromDiskIndex:", e); }
+        // 回收站自动清理：按 deletedAt 清理超过设定天数的条目（0 = 关闭）
+        if (Number(settings.trashDays) > 0) {
+          try {
+            const n = await purgeOldTrash(settings.trashDays);
+            if (n > 0) {
+              renderAll();
+              toast("已自动清理回收站 " + n + " 项（超过 " + settings.trashDays + " 天）");
+            }
+          } catch (ePC) { console.warn("[MuMu助手] purgeOldTrash:", ePC); }
+        }
         // 32.3.0：不再打开就开扫。先让面板可点，用户首次交互或最多 2 秒后再跑
         whenIdle(() => { runBackgroundSync({ silent: false }); }, 2000);
       }

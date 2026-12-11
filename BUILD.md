@@ -204,14 +204,20 @@ ExtendScript 的全局环境在 PS 进程内**一直存活**，重开面板不�
 
 当前约定：**改代码就自动升 Patch 位，不打包、不发布**；打包与发版等用户明确要求。
 
-版本号需要同步的位置（4 处）：
+版本号需要同步的位置（4 处，**统一由脚本改，不要手改**）：
+
+```
+pwsh -File scripts\bump-version.ps1 -Version 32.3.16
+pwsh -File scripts\check-version.ps1
+```
 
 | 位置 | 说明 |
 |---|---|
-| `JSX/hostscript.jsx` → `PSL_SCRIPT_VERSION` | 唯一真源，打包/发版脚本都读它 |
+| `version.json` | 唯一真源（打包脚本读它，`check-version.ps1` 拿它比对） |
+| `JSX/hostscript.jsx` → `PSL_SCRIPT_VERSION` | 面板启动时据此判断要不要重载宿主脚本 |
 | `main.js` → `REQUIRED_SCRIPT_VERSION` | 面板判断是否重载宿主脚本 |
 | `CSXS/manifest.xml` → `ExtensionBundleVersion` + `Extension/Version` | CEP 元信息，排查"装的是哪版" |
-| `README.md` 徽章 + `📜 更新历史` 首条 | Release 文案从这里自动提取 |
+| `README.md` 徽章 + `📜 更新历史` 首条 | Release 文案从这里自动提取（徽章由脚本改，历史手写） |
 
 ---
 
@@ -287,7 +293,44 @@ git push origin main
 ⚠ 关闭设置面板只有两条路：点遮罩空白处、按 Esc。`#setOk` / `#setCancel` 已删除，别再往 HTML 里加回来。
 
 ### 9.9 不要在没有 Photoshop 的情况下声称"功能已验证"
-本仓库大量逻辑依赖 PS 运行时（选主体、蒙版、图层复制）。无 PS 时只能做到：`node --check` 语法通过 + 纯 JS 逻辑（扫描/索引）在 Node 里跑通。**汇报时必须区分"语法/逻辑验证"和"真机验证"。**
+
+本仓库大量逻辑依赖 PS 运行时（选主体、蒙版、图层复制）。无 PS 时只能做到：`node --check` 语法通过 + 纯 JS 逻辑（扫描/索引/PSD 头解析）在 Node 里跑通 + 极简假 DOM 冒烟测试（能抓 TDZ 与初始化顺序错误）。**汇报时必须区分"语法/逻辑验证"和"真机验证"。**
+
+### 9.10 缩略图补全：优先读 PSD 内嵌图，别再默认"开文档"（v32.3.15 起）
+
+- 旧链路 `PSL_EnsureThumb` 会 `app.open()` 逐个打开 PSD：几百个缺图素材就是几分钟窗口闪烁 + PS 主线程被占。
+- 新链路 `readPsdEmbeddedThumb`（main.js，纯 Node）直接解析 PSD 头部的图像资源区，取 8BIM 资源 **1033 / 1036** 的 28 字节头之后的 JPEG/PNG，Canvas 缩到 120px 后写成同名 `_t.png`。实测 60 个真实 PSD 命中 60 个，0.5ms/个。
+- 解析要点（踩过的坑）：
+  - 文件签名是 **`8BPS`**，不是 `8BIM`（后者是资源块签名）。
+  - **不要**因为资源块签名不是 `8BIM` 就退出：PS 会写少量 `MeSa` 签名的块，严格判断会提前中断 → 一个都读不到。
+  - 名称字段是 Pascal 串，`(len+1)` 为奇数时要补 1 字节，漏了会整体错位。
+  - 1036 资源头里 `format=1` 表示 JPEG；数据从 `dataStart+28` 开始。
+- 只有读不到内嵌图（老 PSD 没开"最大化兼容性"）才回落到 PS 链路，且保持 1s 间隔。
+- 网络盘（`isNetPath`）上的素材**直接跳过补图**，避免同步 stat 卡死面板。
+
+### 9.11 在线更新必须"备份 + 校验 + 回滚"（v32.3.15 起）
+
+`buildUpdatePs1` / `buildUpdateSh` 的安装段顺序固定为：
+
+1. 解压到 `$tmp/ex`，校验 5 个必需文件存在且 >500 字节（`manifest.xml / main.js / index.html / styles.css / JSX/hostscript.jsx`）；
+2. 把现有扩展目录整体备份到 `$tmp/bak`；
+3. `Copy-Item` 覆盖，失败或覆盖后校验不过 → 用 `bak` 回滚，返回 `ERR:COPY`；
+4. 成功后只清理 `CSXS/` `JSX/` `images/` 里新版没有的文件（**绝不能**全目录比对删除：扩展目录可能就是 git 仓库，`releases/`、`.git/` 会被误删）。
+5. 面板收到 OK 后自动 `location.reload()`；`ensureHost` 会按版本号重新加载宿主脚本，不需要用户重启 PS。
+
+### 9.12 多选与批量宿主函数（v32.3.15 起）
+
+- 选择状态只在内存（`selection` Set），不持久化；换分类会清空。
+- 批量操作走 `PSL_MoveAssets` / `PSL_TrashAssets` / `PSL_DeleteAssets` / `PSL_SetStarredBatch`，一次 `evalScript` 处理 N 条。
+- 传输格式：多行、每行 `file|thumb`；返回同序 `file|thumb|新file|新thumb|fp`，失败行第二段写 `ERR`。**路径里不会出现 `|` 和换行**，这是能这么传的前提。
+- 批量搬移后要让 `it.id` 跟随新路径、并同步 `scanIndex`，否则下次增量扫描会把素材当"已删除"。
+- 视图缓存按**累计卡片数**（`VIEW_CACHE_MAX_CARDS = 800`）封顶，单个超过预算的视图直接不缓存。
+
+### 9.13 版本号只有一个来源（v32.3.15 起）
+
+- `version.json` 是唯一来源；`scripts/bump-version.ps1 -Version x.y.z` 会同步 `main.js` / `hostscript.jsx` / `manifest.xml`（两处）/ README 徽章。
+- `build-release.bat` 从 `version.json` 取版本，并先跑 `scripts/check-version.ps1`；不一致直接中止打包。
+- 不要再手改那些版本号字符串。
 
 ---
 
@@ -297,7 +340,7 @@ git push origin main
 ```
 build-release.bat
 ```
-做的事：正则从 `hostscript.jsx` 读 `PSL_SCRIPT_VERSION` → 打包运行时文件 → `releases\MuMuHelper-v<版本>.zip`。
+做的事：从 `version.json` 取版本 → 跑 `scripts/check-version.ps1` 校验四处版本号一致 → 打包运行时文件 → `releases\MuMuHelper-v<版本>.zip`。
 包内固定 10 项：`CSXS/` `JSX/` `images/` `index.html` `main.js` `styles.css` 两个部署脚本 `README.md`（不含 BUILD.md / temp / releases）。
 打包后自检：
 ```
