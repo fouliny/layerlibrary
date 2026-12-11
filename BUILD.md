@@ -386,6 +386,9 @@ Windows 部署脚本：复制文件 + 写 `HKCU\Software\Adobe\CSXS.9~13\PlayerD
    Set-Content -LiteralPath "$env:TEMP\_hs.js" -Value (($src -split "`n" | ? { $_ -notmatch '^\s*#' }) -join "`n") -Encoding UTF8
    node --check "$env:TEMP\_hs.js"
    ```
+
+5. **假 DOM 冒烟**（v32.3.15 起）：`node scripts\smoke-main.js`
+   用极简假 DOM 跑一遍 main.js 的加载 + `init()`（演示模式），能抓 5 类致命问题：TDZ（声明晚于使用）、初始化顺序、缺失的 DOM id、顶层未捕获异常、状态迁移崩溃。**它不能替代真机，但能挡住"打开就永久转圈"那一类。**
 5. **扫描逻辑单测**（在真实库上跑，不碰 PS）：把 `main.js` 里从 `const ASSET_EXT`（提供 `isAssetName`）与 `const _nrm = (p) =>`（提供扫描实现）两段切出来 `new Function` 执行，注入 `NODEIO`、`TRASH_DIR` 两个外部依赖。脚本放 `temp/`，**用完删除**。
    期望结果：`added` 数 == 索引条目数，`deleted` 为 0，第二遍增量全 0。
 6. **版本探针**：面板设置里两个版本号；或 `PSL_Version()`。
