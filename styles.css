@@ -167,7 +167,7 @@ input, textarea {
 }
 .search-ico { position: absolute; left: 9px; color: var(--text-dim); pointer-events: none; }
 .search input {
-  width: 100%; height: 28px;
+  width: 100%; min-width: 0; height: 28px;   /* min-width:0：窄面板下输入框才能跟着收缩，不把排序按钮挤到重叠 */
   padding: 0 10px 0 30px;
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -534,6 +534,10 @@ input, textarea {
 .modal {
   width: 256px;
   max-width: calc(100vw - 24px);   /* 窄面板下弹窗不超出可视区 */
+  /* 低分辨率/小屏：弹窗最高占满可视区并内部滚动，设置项再多也不会底部被裁掉 */
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-2);
   border: 1px solid var(--border-2);
   border-radius: var(--radius);
@@ -907,7 +911,7 @@ input[type="range"]::-webkit-slider-thumb {
    宽度过小时工具栏允许换行，避免控件被压得堆叠在一起。
    （比 320px 还窄的情况由 body 横向滚动兜底，见文件头部）
    ============================================================ */
-@media (max-width: 360px) {
+@media (max-width: 420px) {
   .toolbar { flex-wrap: wrap; }
   /* 第一行两端对齐：分类下拉靠左、排序靠右，右边缘与第二行搜索行的齿轮对齐 */
   .toolbar .dropdown { margin-right: auto; }
@@ -915,6 +919,8 @@ input[type="range"]::-webkit-slider-thumb {
   .search-row { order: 99; flex: 1 1 100%; min-width: 0; }
   .no-flex-gap .toolbar .search-row { margin-left: 0; margin-top: 8px; }
   .no-flex-gap .search-row > * + * { margin-left: 8px; }
+  /* 窄屏稍微收紧排序按钮，保证 320px 最窄面板也放得下 */
+  .sort-key { padding: 0 6px; }
 }
 
 @media (max-width: 330px) {
