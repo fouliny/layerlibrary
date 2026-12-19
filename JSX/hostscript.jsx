@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.23";
+var PSL_SCRIPT_VERSION = "32.3.24";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -37,6 +37,11 @@ function PSL_ApplyUpdate(scriptText) {
     try {
         var dir = new Folder(_pslTempDir() + "/MuMuHelper_update");
         if (!dir.exists) dir.create();
+        // 关键：启动更新前先删掉上一次留下的 result.txt / progress.txt。
+        // 否则面板第一次轮询会读到最后一次更新残留的 OK → 立刻显示“更新成功”，
+        // 实际新脚本可能还在下载/根本没跑（“假更新、重启还是老版本”的根因）。
+        try { var oldRes = new File(dir.fsName + "/result.txt"); if (oldRes.exists) oldRes.remove(); } catch (eRst) {}
+        try { var oldPrg = new File(dir.fsName + "/progress.txt"); if (oldPrg.exists) oldPrg.remove(); } catch (ePst) {}
         if (_pslIsMac()) {
             // Mac：写 shell 脚本，nohup 后台静默执行（system 立即返回，不阻塞面板）
             var sh = new File(dir.fsName + "/apply_update.sh");

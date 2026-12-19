@@ -560,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.23";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.24";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -5169,10 +5169,9 @@
   
     // 生成更新脚本（全 ASCII；ps1 由 PowerShell 执行，单引号字符串避免转义地狱）
     // 阶段进度写 progress.txt：DOWNLOAD <pct>（流式下载真实百分比）→ EXTRACT → INSTALL
-    function buildUpdatePs1(tag, extDir) {
+    function buildUpdatePs1(tag, extDir, wantVer) {
       return [
         "$ErrorActionPreference = 'Stop'",
-        "Start-Sleep -Seconds 1",
         "$tmp = Join-Path $env:TEMP 'MuMuHelper_update'",
         "$zip = Join-Path $tmp 'update.zip'",
         "$ex  = Join-Path $tmp 'ex'",
@@ -5180,9 +5179,12 @@
         "$prg = Join-Path $tmp 'progress.txt'",
         "$url = 'https://github.com/fouliny/layerlibrary/releases/download/" + tag + "/MuMuHelper-" + tag + ".zip'",
         "$ext = '" + extDir + "'",
-        "if (Test-Path $res) { Remove-Item $res -Force }",
-        "if (Test-Path $prg) { Remove-Item $prg -Force }",
+        "$want = '" + String(wantVer || "").replace(/[^0-9.]/g, "") + "'",
+        // 最先把上一轮遗留的结果/进度清掉（JSX 启动前也清过一次，双保险）：防止面板读到旧 OK 假成功
         "if (-not (Test-Path $tmp)) { New-Item -ItemType Directory -Path $tmp | Out-Null }",
+        "if (Test-Path $res) { Remove-Item $res -Force -ErrorAction SilentlyContinue }",
+        "if (Test-Path $prg) { Remove-Item $prg -Force -ErrorAction SilentlyContinue }",
+        "Start-Sleep -Seconds 1",
         "'STEP:START' | Out-File $prg -Encoding ascii",
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
         "$err = ''",
@@ -5240,6 +5242,13 @@
         "        if ((-not (Test-Path $np)) -or ((Get-Item $np).Length -lt 500)) { $copyOk = $false }",
         "      }",
         "    }",
+        // 真正校验安装后的版本号：文件都在但内容还是旧版（拷贝未生效/路径不对）必须判失败，绝不假成功
+        "    if ($copyOk) {",
+        "      $instMain = ''; $instJsx = ''",
+        "      try { $mtxt = [IO.File]::ReadAllText((Join-Path $ext 'main.js')); if ($mtxt -match 'REQUIRED_SCRIPT_VERSION\\s*=\\s*\"([0-9.]+)\"') { $instMain = $Matches[1] } } catch {}",
+        "      try { $jtxt = [IO.File]::ReadAllText((Join-Path $ext 'JSX\\hostscript.jsx')); if ($jtxt -match 'PSL_SCRIPT_VERSION\\s*=\\s*\"([0-9.]+)\"') { $instJsx = $Matches[1] } } catch {}",
+        "      if ($want -and (($instMain -ne $want) -or ($instJsx -ne $want))) { $copyOk = $false }",
+        "    }",
         "    if (-not $copyOk) {",
         "      if (Test-Path $bak) { Copy-Item (Join-Path $bak '*') $ext -Recurse -Force -ErrorAction SilentlyContinue }",
         "      throw 'COPY'",
@@ -5267,8 +5276,9 @@
     // 生成 Mac 更新脚本（全 ASCII；/bin/sh 执行，单引号字符串避免转义地狱）
     // 与 ps1 同构：curl 后台下载 + stat 轮询文件大小算真实百分比 → 解压 → 覆盖 → 写 result.txt
     // stat -f%z 是 BSD（macOS）语法；本脚本只在 Mac 上运行
-    function buildUpdateSh(tag, extDir) {
+    function buildUpdateSh(tag, extDir, wantVer) {
       const safeExt = String(extDir).replace(/'/g, "'\\''");
+      const safeWant = String(wantVer || "").replace(/[^0-9.]/g, "");
       return [
         "#!/bin/sh",
         "sleep 1",
@@ -5320,6 +5330,12 @@
         "    for f in CSXS/manifest.xml main.js index.html JSX/hostscript.jsx; do",
         "      if [ ! -s \"$EXT/$f\" ]; then cp -R \"$BK\"/. \"$EXT\"/ 2>/dev/null; err='COPY'; fi",
         "    done",
+        "  fi",
+        "  if [ -z \"$err\" ]; then",
+        "    WANT='" + safeWant + "'",
+        "    IM=$(grep -o 'REQUIRED_SCRIPT_VERSION = \"[0-9.]*\"' \"$EXT/main.js\" 2>/dev/null | head -1 | sed 's/.*\"\\(.*\\)\"/\\1/')",
+        "    IJ=$(grep -o 'PSL_SCRIPT_VERSION = \"[0-9.]*\"' \"$EXT/JSX/hostscript.jsx\" 2>/dev/null | head -1 | sed 's/.*\"\\(.*\\)\"/\\1/')",
+        "    if [ -n \"$WANT\" ] && { [ \"$IM\" != \"$WANT\" ] || [ \"$IJ\" != \"$WANT\" ]; }; then cp -R \"$BK\"/. \"$EXT\"/ 2>/dev/null; err='COPY'; fi",
         "  fi",
         "  rm -rf \"$BK\"",
         "fi",
@@ -5427,7 +5443,7 @@
       updFill.style.width = "0%";
       updStepText.textContent = "（1/4）正在启动更新程序…";
       setUpdateStatus("更新状态：正在启动更新程序（目标 v" + (latestVer || tag) + "）…", "");
-      const script = IS_MAC ? buildUpdateSh(tag, extDir) : buildUpdatePs1(tag, extDir);
+      const script = IS_MAC ? buildUpdateSh(tag, extDir, latestVer) : buildUpdatePs1(tag, extDir, latestVer);
       const r = await evalScript("PSL_ApplyUpdate('" + esc(script) + "')");
       if (String(r).indexOf("ERR:") === 0) {
         const em = String(r).slice(4);
