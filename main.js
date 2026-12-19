@@ -560,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.22";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.23";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -697,8 +697,8 @@
     let savedCount = 0, lastName = "图层";
     for (const ln of dataLines) {
       const parts = ln.split(":::");
-      const psdPath   = parts[0] || "";
-      const pngPath   = parts[1] || "";
+      const psdPath   = _nrm(parts[0] || "");
+      const pngPath   = _nrm(parts[1] || "");
       const savedName = parts[2] || "图层";
       const kind      = parts[3] || "";
       if (!psdPath) continue;
@@ -714,9 +714,16 @@
         createdAt: Date.now(),
         size: 0
       };
-      const idx = state.items.findIndex((it) => it.id === psdPath);
-      if (idx >= 0) state.items[idx] = newItem;
-      else state.items.unshift(newItem);
+      // ⚠ 宿主返回的 fsName 是反斜杠（D:\素材\...），扫描/索引里的 id 是正斜杠
+      //   （D:/素材/...）。不统一就匹配不上 → 立即多出一张重复卡片，刷新面板
+      //   时 loadState 的正斜杠去重又会把它修好（“加完双份、刷新正常”的根因）。
+      //   这里按统一路径先清掉同路径旧条目，再放新条目。
+      const prevSame = state.items.filter((it) => _nrm(it.id) === psdPath);
+      if (prevSame.length) {
+        state.items = state.items.filter((it) => _nrm(it.id) !== psdPath);
+        if (prevSame[0] && prevSame[0].starred) newItem.starred = prevSame[0].starred;
+      }
+      state.items.unshift(newItem);
       savedCount++;
       lastName = savedName;
     }
@@ -2483,9 +2490,10 @@
     if (settings.sortKey !== "manual") {
       settings.sortKey = "manual";
       saveSettings();
+      try { markSort(); } catch (e) {}   // 拖拽自动切手动后同步按钮高亮
     }
     saveState();
-    scheduleIndexWrite();
+    scheduleIndexWrite(0);   // 拖拽后立刻写盘索引，不等 800ms 节流（避免关面板/同步冲掉顺序）
     renderGrid(true);   // 保持滚动位置，重排后视野不跳
   }
 
@@ -2524,7 +2532,7 @@
 
   // 应用索引 JSON 里的排序：分类顺序（cats）+ 素材手动排序（items[].order，相对路径匹配）。
   // 索引随库走：U盘拷贝/换机/远程同步后打开，排序与源端一致
-  function applyOrderFromParsed(idx) {
+  function applyOrderFromParsed(idx, force) {
     if (!idx || !idx.v) return false;
     let changed = false;
     // 分类顺序：文件里有的分类按索引顺序前置，索引外的（本地新建）保持原相对位置在后
@@ -2557,7 +2565,9 @@
         const rel = relKeyOf(it.file);
         if (!rel) continue;
         const v = byRel[rel];
-        if (v !== undefined && v > 0 && it.order !== v) {
+        // force=true 才用磁盘索引覆盖已有 order（远程同步显式要求以远程为准）；
+        // 本地后台同步只补缺失 order，绝不拿可能还没落盘的旧索引覆盖用户刚拖好的排序
+        if (v !== undefined && v > 0 && (force || !it.order) && it.order !== v) {
           it.order = v;
           changed = true;
         }
@@ -2567,10 +2577,10 @@
   }
 
   // 读本地磁盘索引并应用排序（本地库/切库/重建后的恢复路径）
-  async function applyOrderFromIndex() {
+  async function applyOrderFromIndex(force) {
     const idx = await readDiskIndex();
     if (!idx) return;
-    if (applyOrderFromParsed(idx)) saveState();
+    if (applyOrderFromParsed(idx, force)) saveState();
   }
 
   // 按 file 路径合并一组素材条目（远程同步增量更新用）：已有覆盖字段，没有则新增
@@ -2775,9 +2785,10 @@
   }
 
   // 节流写盘：所有素材增删改点调用；失败静默（索引只是加速缓存，磁盘才是真相）
-  function scheduleIndexWrite() {
+  function scheduleIndexWrite(delay) {
     if (MOCK || !hostReady || !settings.assetDir) return;
     clearTimeout(_indexWriteTimer);
+    const ms = delay === 0 ? 0 : 800;
     _indexWriteTimer = setTimeout(async () => {
       try {
         const r = await evalScript(
@@ -2785,7 +2796,7 @@
         );
         if (String(r).indexOf("OK:") !== 0) console.warn("[MuMu助手] 磁盘索引写盘失败:", String(r));
       } catch (e) { /* 索引写失败不影响主流程 */ }
-    }, 800);
+    }, ms);
   }
 
   // 读回磁盘索引；不存在/损坏返回 null
@@ -3615,6 +3626,9 @@
         if (!old.order) old.order = it.createdAt || Date.now();
         changed++;
       } else {
+        // 新扫到的素材也要带 order（与 createdAt 对齐）：缺 order 时手动排序
+        // 会把它当 0 排到最底，刚添加完顺序就“记不住/乱跳”，刷新后才补回来
+        if (!it.order) it.order = it.createdAt || Date.now();
         state.items.push(it);
         byId.set(it.id, it);
         changed++;
@@ -4974,7 +4988,7 @@
         const ris = await evalScript("PSL_ReadIndex('" + esc(remoteRoot) + "')");
         const rs = payload(ris);
         if (rs && String(rs).indexOf("ERR:") !== 0) {
-          if (applyOrderFromParsed(JSON.parse(rs))) saveState();
+          if (applyOrderFromParsed(JSON.parse(rs), true)) saveState();
         }
       } catch (eR) { /* 远程无索引或读取失败：跳过排序同步 */ }
       reclassifyItems();
@@ -5883,6 +5897,7 @@
     setTimeout(function () { if (initLoadingEl) initLoadingEl.hidden = true; }, 20000);
 
     loadSettings();
+    try { markSort(); } catch (eMS) {}   // 排序按钮高亮必须按已保存的 sortKey/sortDir 回显
     markGlobalSearch();
     loadState();
     scanIndex = loadScanIndex();
