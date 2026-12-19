@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.19";
+var PSL_SCRIPT_VERSION = "32.3.20";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -57,10 +57,13 @@ function PSL_ApplyUpdate(scriptText) {
         vbs.encoding = "UTF-8";
         vbs.open("w");
         // vbs 全 ASCII；用 FSO 取自身所在目录拼 ps1 路径，不硬编码 TEMP
-        vbs.write('Set sh = CreateObject("WScript.Shell")\n' +
-                  'sh.Run "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"\"" & ' +
+        // ⚠ VBScript 里双引号要用 "" 转义（不是 \"）。旧版写成 \" 导致
+        //   「运行时错误：类型不匹配」，vbs.execute() 静默失败、ps1 从未启动 →
+        //   点检查更新后永远没反应（32.3.14 无法更新的根因）。32.3.20 修正。
+        vbs.write('Set sh = CreateObject("WScript.Shell")\r\n' +
+                  'sh.Run "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & ' +
                   'CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName) & ' +
-                  '"\\apply_update.ps1\"\"", 0, False\n');
+                  '"\apply_update.ps1""", 0, False\r\n');
         vbs.close();
         vbs.execute();
         return "OK";

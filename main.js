@@ -560,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.19";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.20";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4205,6 +4205,7 @@
   const updFill = $("#updFill");
   const updStepText = $("#updStepText");
   const updDir = $("#updDir");
+  const updStatus = $("#updStatus");
 
   function markThemeChips(key) {
     themeGrid.querySelectorAll(".theme-chip").forEach((el) => {
@@ -5166,9 +5167,10 @@
         "if (Test-Path $res) { Remove-Item $res -Force }",
         "if (Test-Path $prg) { Remove-Item $prg -Force }",
         "if (-not (Test-Path $tmp)) { New-Item -ItemType Directory -Path $tmp | Out-Null }",
+        "'STEP:START' | Out-File $prg -Encoding ascii",
         "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
         "$err = ''",
-        // ① 流式下载：每 64KB 写一次真实百分比，面板进度条实时反映
+        // ① 流式下载：每 64KB 写一次真实百分比 + 已下载/总大小（KB），面板进度条实时反映
         "try {",
         "  'STEP:DOWNLOAD 0' | Out-File $prg -Encoding ascii",
         "  $req = [System.Net.HttpWebRequest]::Create($url)",
@@ -5186,7 +5188,7 @@
         "        $done = $done + $n",
         "        if ($total -gt 0) {",
         "          $pct = [int](100 * $done / $total)",
-        "          'STEP:DOWNLOAD ' + $pct | Out-File $prg -Encoding ascii",
+        "          'STEP:DOWNLOAD ' + $pct + ' ' + [int]($done / 1024) + ' ' + [int]($total / 1024) | Out-File $prg -Encoding ascii",
         "        }",
         "      }",
         "    } finally { $fs.Close() }",
@@ -5264,6 +5266,7 @@
         "rm -f \"$RES\" \"$PRG\"",
         "mkdir -p \"$D\"",
         "err=''",
+        "echo 'STEP:START' > \"$PRG\"",
         "echo 'STEP:DOWNLOAD 0' > \"$PRG\"",
         "LEN=$(curl -sIL \"$URL\" | awk 'tolower($1)==\"content-length:\"{n=$2} END{gsub(\"\\r\",\"\",n); print n+0}')",
         "curl -sL --fail -o \"$ZIP\" \"$URL\" &",
@@ -5273,7 +5276,7 @@
         "  if [ \"$LEN\" -gt 0 ] 2>/dev/null; then",
         "    PCT=$((DONE*100/LEN))",
         "    [ \"$PCT\" -gt 100 ] && PCT=100",
-        "    echo \"STEP:DOWNLOAD $PCT\" > \"$PRG\"",
+        "    echo \"STEP:DOWNLOAD $PCT $((DONE/1024)) $((LEN/1024))\" > \"$PRG\"",
         "  fi",
         "  sleep 1",
         "done",
@@ -5311,77 +5314,131 @@
       ].join("\n");
     }
     
-    // 更新进度条 UI：DOWNLOAD pct → 百分比；EXTRACT/INSTALL → 阶段文字
+    // 常驻更新状态区（设置面板内）：正在检查/下载到哪一步/下载位置/成功或失败原因都留在这里
+    function setUpdateStatus(text, kind) {
+      if (!updStatus) return;
+      updStatus.hidden = !text;
+      updStatus.textContent = text || "";
+      updStatus.className = "upd-status" + (kind ? " " + kind : "");
+    }
+    // 更新进度条 UI：START → 启动；DOWNLOAD pct doneKB totalKB → 百分比+大小；EXTRACT/INSTALL → 阶段
     function updateProgressUi(s) {
-      if (String(s).indexOf("STEP:DOWNLOAD") === 0) {
-        const pct = parseInt(String(s).split(" ")[1], 10);
+      const t = String(s || "");
+      if (t.indexOf("STEP:START") === 0) {
+        updFill.style.width = "2%";
+        updStepText.textContent = "（1/4）更新程序已启动，正在连接 GitHub…";
+      } else if (t.indexOf("STEP:DOWNLOAD") === 0) {
+        const parts = t.split(" ");
+        const pct = parseInt(parts[1], 10);
         const p = isNaN(pct) ? 0 : Math.max(0, Math.min(100, pct));
         updFill.style.width = p + "%";
-        updStepText.textContent = "正在下载更新包… " + p + "%";
-      } else if (String(s).indexOf("STEP:EXTRACT") === 0) {
-        updFill.style.width = "100%";
-        updStepText.textContent = "正在解压更新包…";
-      } else if (String(s).indexOf("STEP:INSTALL") === 0) {
-        updFill.style.width = "100%";
-        updStepText.textContent = "正在覆盖安装…";
+        const done = parseInt(parts[2], 10);
+        const total = parseInt(parts[3], 10);
+        const sizeTxt = (!isNaN(done) && !isNaN(total) && total > 0) ? "（" + done + " KB / " + total + " KB）" : "";
+        updStepText.textContent = "（2/4）正在下载更新包… " + p + "%" + sizeTxt;
+      } else if (t.indexOf("STEP:EXTRACT") === 0) {
+        updFill.style.width = "70%";
+        updStepText.textContent = "（3/4）正在解压并校验更新包…";
+      } else if (t.indexOf("STEP:INSTALL") === 0) {
+        updFill.style.width = "90%";
+        updStepText.textContent = "（4/4）正在备份并覆盖安装插件文件…";
       }
+      return t;
     }
-    
-    // 轮询更新：每轮先读进度更新进度条，再读结果；有结果或超时(160s)返回
-    function pollUpdate() {
+    // 面板 Node 直接拉起 ps1（不依赖 VBS）：万一 VBS 被安全软件拦截，10 秒没动静时兜底重试
+    function nodeLaunchUpdatePs1(dir) {
+      try {
+        if (IS_MAC || !NODEIO || !NODEIO.path) return false;
+        const cp = require("child_process");
+        const ps1 = NODEIO.path.join(String(dir || ""), "apply_update.ps1");
+        if (!NODEIO.fs.existsSync(ps1)) return false;
+        const child = cp.spawn("powershell.exe",
+          ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", ps1],
+          { detached: true, stdio: "ignore", windowsHide: true });
+        child.unref();
+        return true;
+      } catch (e) { return false; }
+    }
+    // 轮询更新：每轮先读进度更新进度条，再读结果；有结果或超时(180s)返回
+    function pollUpdate(updDirPath) {
       return new Promise((resolve) => {
         let tries = 0;
+        let sawProgress = false;
+        let fallbackTried = false;
         const timer = setInterval(async () => {
           tries++;
           try {
             const p = await evalScript("PSL_ReadUpdateProgress()");
-            updateProgressUi(String(p).replace(/^OK:/, ""));
+            const pClean = updateProgressUi(String(p).replace(/^OK:/, ""));
+            if (pClean && pClean !== "NONE") sawProgress = true;
+            if (!sawProgress && !fallbackTried && tries >= 10 && !IS_MAC) {
+              fallbackTried = true;
+              setUpdateStatus("更新程序 10 秒没有响应，可能启动被拦截，正在改用直接方式重试…", "err");
+              if (nodeLaunchUpdatePs1(updDirPath)) setUpdateStatus("已改用直接方式启动更新程序，继续等待…", "");
+            }
             const r = await evalScript("PSL_ReadUpdateResult()");
-            if (r.indexOf("PENDING") >= 0 && tries < 160) return;   // 还在跑，继续等
+            if (r.indexOf("PENDING") >= 0 && tries < 180) return;   // 还在跑，继续等
             clearInterval(timer);
             resolve(r);
           } catch (e) {
-            if (tries < 160) return;   // 宿主瞬时忙，再等一轮
+            if (tries < 180) return;   // 宿主瞬时忙，再等一轮
             clearInterval(timer);
             resolve("ERR:TIMEOUT");
           }
         }, 1000);
       });
     }
-    
-    // 静默下载并覆盖部署：进度条实时展示下载/解压/安装阶段；成功 → “升级完成，请重启 PS”
-    async function applyUpdate(tag) {
+    function shownUpdateError(msg) {
+      const e = new Error(msg);
+      e._shown = true;      // 状态区已经写过，不让外层 catch 覆盖成“检查更新失败”
+      return e;
+    }
+    // 下载并覆盖部署：状态区 + 进度条实时展示 下载/解压/安装 每一步；结果常驻不消失
+    async function applyUpdate(tag, latestVer) {
       const extDir = getExtDir();
-      if (!extDir) throw new Error("无法定位插件目录");
-      if (!hostReady) throw new Error("PS 联动未就绪，请重开面板后重试");
-      // 展示进度条 + 下载位置（%TEMP%/MuMuHelper_update，更新完自动清理）
+      if (!extDir) throw shownUpdateError("无法定位插件目录，请手动下载 zip 安装");
+      if (!hostReady) throw shownUpdateError("PS 联动未就绪，请重开面板后重试");
+      let updDirPath = "";
       try {
         const d = await evalScript("PSL_GetUpdateDir()");
-        updDir.textContent = "下载位置：" + String(d).replace(/^OK:/, "");
+        updDirPath = String(d).replace(/^OK:/, "");
+        if (updDir) {
+          updDir.textContent = "安装包下载位置：" + updDirPath + (IS_MAC ? "/" : "\\") + "update.zip（更新结束自动删除）";
+          updDir.title = updDir.textContent;
+        }
       } catch (e) {}
       updateProgress.hidden = false;
       updFill.style.width = "0%";
-      updStepText.textContent = "正在准备更新…";
+      updStepText.textContent = "（1/4）正在启动更新程序…";
+      setUpdateStatus("更新状态：正在启动更新程序（目标 v" + (latestVer || tag) + "）…", "");
       const script = IS_MAC ? buildUpdateSh(tag, extDir) : buildUpdatePs1(tag, extDir);
       const r = await evalScript("PSL_ApplyUpdate('" + esc(script) + "')");
       if (String(r).indexOf("ERR:") === 0) {
+        const em = String(r).slice(4);
         updateProgress.hidden = true;
-        throw new Error(String(r).slice(4));
+        setUpdateStatus("❌ 更新失败：无法启动更新程序（" + em + "）", "err");
+        throw shownUpdateError("无法启动更新程序：" + em);
       }
-      const res = await pollUpdate();
-      updateProgress.hidden = true;
+      setUpdateStatus("更新程序已启动，正在连接 GitHub 下载安装包…（下载位置：" + (updDirPath || "系统临时目录/MuMuHelper_update") + "）", "");
+      const res = await pollUpdate(updDirPath);
       const m = String(res || "").replace(/^OK:/, "");
       if (m === "OK") {
-        // 安装完成：面板自动重载即可用上新版（重载时 ensureHost 会按版本号重新加载宿主脚本）
+        updFill.style.width = "100%";
+        updStepText.textContent = "（4/4）更新安装完成";
+        setUpdateStatus("✅ 更新成功：已安装 v" + (latestVer || tag) + "，正在重载面板…", "ok");
         toast("升级完成，正在重载面板…");
-        setTimeout(() => { try { location.reload(); } catch (e) {} }, 1200);
+        setTimeout(() => { try { location.reload(); } catch (e) {} }, 1500);
         return;
       }
-      if (m === "ERR:DOWNLOAD") throw new Error("下载更新包失败（网络/代理问题），请稍后重试");
-      if (m === "ERR:EXTRACT") throw new Error("更新包解压失败（安装包损坏或文件不全），请重新检查");
-      if (m === "ERR:COPY") throw new Error("覆盖插件文件失败，已自动回滚到旧版本；请稍后重试或手动部署");
-      if (m === "ERR:TIMEOUT") throw new Error("更新超时，请稍后重试");
-      throw new Error("更新失败（" + (m || "未知原因") + "）");
+      updateProgress.hidden = true;
+      let errText = "";
+      if (m === "ERR:DOWNLOAD") errText = "更新失败（阶段 2/4 下载）：无法从 GitHub 下载安装包（网络不可达 / 需要开启代理 / 被安全软件拦截）。请确认网络后重试，或到 Releases 页面手动下载 zip。";
+      else if (m === "ERR:EXTRACT") errText = "更新失败（阶段 3/4 解压校验）：更新包损坏或文件不全，请重新检查更新或手动下载。";
+      else if (m === "ERR:COPY") errText = "更新失败（阶段 4/4 覆盖安装）：已自动回滚到旧版本；可稍后重试或手动下载 zip 部署。";
+      else if (m === "ERR:TIMEOUT") errText = "更新超时（180 秒）：更新程序可能被安全软件拦截，或下载太慢。可到下载位置查看 update.zip 是否完整，或手动下载 zip 安装。";
+      else errText = "更新失败（" + (m || "未知原因") + "）";
+      setUpdateStatus("❌ " + errText, "err");
+      throw shownUpdateError(errText);
     }
   
     async function checkForUpdate() {
@@ -5390,6 +5447,8 @@
       _updating = true;
       updateCheck.disabled = true;
       updateCheck.textContent = "检查中…";
+      updateProgress.hidden = true;
+      setUpdateStatus("（1/4）正在连接 GitHub 检查最新版本…", "");
       try {
         // GitHub API 支持 CORS，CEP 的 fetch 可直接查询（fetchRemote 内部 20s 超时兜底）
         const resp = await fetchRemote("https://api.github.com/repos/fouliny/layerlibrary/releases/latest");
@@ -5400,21 +5459,29 @@
         const latest = String(tag).replace(/^v/i, "");
         if (!/^\d+(\.\d+){0,2}$/.test(latest)) throw new Error("版本号解析失败（" + tag + "）");
         if (!verGt(latest, REQUIRED_SCRIPT_VERSION)) {
+          setUpdateStatus("✅ 已是最新版本 v" + REQUIRED_SCRIPT_VERSION + "，无需更新。", "ok");
           toast("已是最新版本 v" + REQUIRED_SCRIPT_VERSION);
           return;
         }
-        toast("发现新版本 v" + latest + "，正在后台下载更新…");
+        setUpdateStatus("发现新版本 v" + latest + "（当前 v" + REQUIRED_SCRIPT_VERSION + "），准备下载更新…", "");
+        toast("发现新版本 v" + latest + "，正在下载更新…");
         updateCheck.textContent = "更新中…";
-        await applyUpdate(tag);
+        await applyUpdate(tag, latest);
       } catch (e) {
         const msg = String((e && e.message) || e || "");
         if (e && e.name === "AbortError") {
-          toast("访问 GitHub 超时，请检查网络/代理后重试", true);
-        } else if (/failed to fetch|networkerror|load failed|net::|dns|resolve/i.test(msg)) {
-          // 网络不可达：给用户看得懂的中文提示，而不是原始的英文 fetch 错误
-          toast("无法访问 GitHub（网络不可达或需开启代理/VPN），请检查网络后重试", true);
+          const mt = "无法访问 GitHub：连接超时（网络不可达或需要开启代理/VPN）。请检查网络后重试。";
+          setUpdateStatus("❌ 检查更新失败：" + mt, "err");
+          toast(mt, true);
+        } else if (/failed to fetch|networkerror|load failed|net::|dns|resolve|ERR_/i.test(msg)) {
+          const mt = "无法访问 GitHub（网络不可达或需开启代理/VPN），检查更新失败。请检查网络后重试。";
+          setUpdateStatus("❌ 检查更新失败：" + mt, "err");
+          toast(mt, true);
+        } else if (e && e._shown) {
+          toast(msg, true);   // 失败原因已由 applyUpdate 写进常驻状态区
         } else {
-          toast("检查更新失败：" + msg, true);
+          setUpdateStatus("❌ 检查更新失败：" + msg, "err");
+          toast(msg, true);
         }
       } finally {
         _updating = false;

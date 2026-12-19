@@ -572,9 +572,9 @@ input, textarea {
 }
 .upd-meta {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
   margin-top: 5px;
   font-size: 11px;
   color: var(--text-dim);
@@ -582,11 +582,22 @@ input, textarea {
 .upd-meta .upd-dir {
   color: var(--text-faint);
   font-size: 10px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 55%;
+  white-space: normal;
+  word-break: break-all;
 }
+/* 更新状态文字（检查中 / 失败原因 / 成功提示，常驻不消失） */
+.upd-status {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: rgba(128,128,128,0.12);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  word-break: break-word;
+}
+.upd-status.ok { color: #3fb950; border: 1px solid rgba(63,185,80,0.4); background: rgba(63,185,80,0.08); }
+.upd-status.err { color: var(--danger); border: 1px solid rgba(240,80,110,0.45); background: rgba(240,80,110,0.08); }
 
 /* 设置弹窗底部作者信息 */
 .author-line {
