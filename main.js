@@ -560,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.26";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.27";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4286,18 +4286,17 @@
   }
 
   // 实时预览缩略图大小
-  let _sizeApplyTimer = null;
   setSize.addEventListener("input", () => {
     setSizeVal.textContent = setSize.value + " px";
     document.documentElement.style.setProperty("--card-min", setSize.value + "px");
-    // 实时重算列数
+    // 实时重算列数；卡片是正方形，.thumb-wrap 用 top/left/right/bottom:0 自动铺满，
+    // 不能再把滑块像素值写成它的内联 height：列宽由 1fr 均分通常比 cardSize 大，
+    // 写死高度会让缩略图只铺上半截，下半截露出卡片深色底（拖动滑块后出现“不透明遮罩”的根因）。
     recalcCols(Number(setSize.value));
-    // 卡片的缩略图高度是内联样式，拖动结束后批量更新已渲染卡片（防抖，避免拖动中频繁写 DOM）
-    clearTimeout(_sizeApplyTimer);
-    _sizeApplyTimer = setTimeout(() => {
-      const wraps = grid.querySelectorAll(".thumb-wrap");
-      for (let i = 0; i < wraps.length; i++) wraps[i].style.height = setSize.value + "px";
-    }, 180);
+    const wraps = grid.querySelectorAll(".thumb-wrap");
+    for (let i = 0; i < wraps.length; i++) {
+      if (wraps[i].style.height) wraps[i].style.height = "";
+    }
   });
 
   // 主题选择：点选即即时预览 + 立刻落盘（设置面板没有保存按钮，不存重启就回默认）
