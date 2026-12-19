@@ -270,11 +270,27 @@ input, textarea {
   align-items: center;
   justify-content: center;
 }
+/* 缩略图加载中：显示“正在加载...”文字，img 隐藏，绝不出现破图图标 */
+.thumb-loading {
+  position: absolute; left: 0; right: 0; top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+  font-size: 11px; line-height: 1.3;
+  color: var(--text-dim);
+  letter-spacing: .5px;
+  padding: 0 4px;
+  pointer-events: none;
+  z-index: 1;
+}
 /* 缩略图图片：等比缩放，不超出容器 */
 .card-thumb {
   max-width: 100%; max-height: 100%;
   width: auto; height: auto;
   display: block;
+}
+/* 加载中/等待重试：隐藏 img（不放破图图标），由 .thumb-loading 文字占位 */
+.card-thumb.thumb-pending {
+  visibility: hidden;
 }
 /* 缺缩略图占位图标：小号居中显示（后台补生成成功前），保持卡片不割裂 */
 .card-thumb.thumb-none {

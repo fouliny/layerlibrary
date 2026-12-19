@@ -346,6 +346,74 @@
     return s.toLowerCase().indexOf(from.toLowerCase() + "/") === 0 ? to + s.slice(from.length) : p;
   }
 
+  /* ---------- 设置持久化（双保险，32.3.18） ----------
+     以前设置只存在 localStorage → 实际落在 CEP 的临时缓存目录
+     （Windows：C:\Users\<用户>\AppData\Local\Temp\cep_cache\PHXS_<PS版本>_...\Local Storage\leveldb）。
+     清临时文件/系统清理、PS 升级（目录名带 PS 版本）、重装 PS 都会让它消失，
+     素材库地址 / 远程路径就“莫名其妙丢了”。
+     现在额外写一份稳定 JSON 文件（与 PS 版本、插件目录、Temp 都无关）：
+       Windows：%APPDATA%\MuMuHelper\settings.json
+       Mac：    ~/Library/Application Support/MuMuHelper/settings.json
+     启动时文件优先于 localStorage；首次升级自动把 localStorage 里的旧设置迁移过去。 */
+  const CFG_DIR_NAME = "MuMuHelper";
+  function settingsFilePath() {
+    try {
+      if (!NODEIO || !NODEIO.fs || !NODEIO.path) return "";
+      const p = NODEIO.path;
+      const ua = (typeof navigator !== "undefined" && (navigator.platform || navigator.userAgent)) || "";
+      let base = "";
+      if (/mac|iphone|ipad/i.test(ua)) {
+        const home = (typeof process !== "undefined" && process.env && process.env.HOME) || "";
+        if (!home) return "";
+        base = p.join(home, "Library", "Application Support");
+      } else {
+        let appdata = (typeof process !== "undefined" && process.env && process.env.APPDATA) || "";
+        if (!appdata) {
+          const prof = (typeof process !== "undefined" && process.env && process.env.USERPROFILE) || "";
+          if (!prof) return "";
+          appdata = p.join(prof, "AppData", "Roaming");
+        }
+        base = appdata;
+      }
+      return p.join(base, CFG_DIR_NAME, "settings.json");
+    } catch (e) { return ""; }
+  }
+  function readSettingsFile() {
+    try {
+      const fp = settingsFilePath();
+      if (!fp) return null;
+      const fs = NODEIO.fs;
+      if (!fs.existsSync(fp)) return null;
+      const obj = JSON.parse(fs.readFileSync(fp, "utf8"));
+      return obj && typeof obj === "object" ? obj : null;
+    } catch (e) {
+      console.warn("[MuMu助手] 读取设置文件失败:", e && e.message);
+      return null;
+    }
+  }
+  function writeSettingsFile() {
+    try {
+      const fp = settingsFilePath();
+      if (!fp) return false;
+      const fs = NODEIO.fs, p = NODEIO.path;
+      const dir = p.dirname(fp);
+      try { if (!fs.existsSync(dir)) fs.mkdirSync(dir); } catch (e0) {}
+      const txt = JSON.stringify({ version: 1, updatedAt: Date.now(), settings: settings }, null, 2);
+      const tmp = fp + ".tmp";
+      try {
+        fs.writeFileSync(tmp, txt, "utf8");
+        fs.renameSync(tmp, fp);                 // 原子替换，写一半断电也不会坏掉旧配置
+        return true;
+      } catch (eR) {
+        try { fs.unlinkSync(tmp); } catch (eU) {}
+        fs.writeFileSync(fp, txt, "utf8");
+        return true;
+      }
+    } catch (e) {
+      console.warn("[MuMu助手] 写入设置文件失败:", e && e.message);
+      return false;
+    }
+  }
   function loadSettings() {
     try {
       const raw = localStorage.getItem(SET_KEY);
@@ -354,6 +422,18 @@
         if (s && typeof s === "object") settings = Object.assign(settings, s);
       }
     } catch (e) {}
+    // 稳定配置文件优先（localStorage 被清空/换 PS 版本后仍能恢复素材库地址、远程路径等全部设置）
+    const cfg = readSettingsFile();
+    if (cfg && cfg.settings && typeof cfg.settings === "object") {
+      for (const k in cfg.settings) {
+        if (Object.prototype.hasOwnProperty.call(cfg.settings, k) && cfg.settings[k] !== undefined) {
+          settings[k] = cfg.settings[k];
+        }
+      }
+    } else if (settingsFilePath()) {
+      // 首次升级到独立配置文件：把现有 localStorage 里的设置立即落一份稳定文件
+      if (settings.assetDir || settings.remotePath || localStorage.getItem(SET_KEY)) writeSettingsFile();
+    }
     // 老版本里 lastFilter 可能存的是 "__all__"（已废弃的"全部图层"），统一清空 → 显示欢迎界面
     if (settings.lastFilter === "__all__") settings.lastFilter = "";
     if (MOCK && !settings.assetDir) settings.assetDir = "（演示模式）C:/Users/…/Documents/ps-layer-library/assets";
@@ -361,6 +441,7 @@
   }
   function saveSettings() {
     try { localStorage.setItem(SET_KEY, JSON.stringify(settings)); } catch (e) {}
+    writeSettingsFile();
   }
   function applyCardSize() {
     const px = Math.max(80, Math.min(260, Number(settings.cardSize) || 120));
@@ -381,8 +462,33 @@
     '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.6"/>' +
     '<path d="M21 15l-5-5L5 21"/></svg>'
   );
+  // 运行时 base64 缩略图缓存（file:// 加载失败时由 Node 直读兜底，只存内存不写 localStorage，
+  // 避免几百张图把本地缓存 5MB 配额撑爆；键 = item.id）
+  const _thumbData = {};
+  // Node 直读文件转 data URL：不经过 PS/CEF 的 file:// 通道，PS 再忙也能拿到；
+  // 只读小文件（缩略图 ~几十 KB），网络盘 / 超大原图直接跳过，避免阻塞面板线程
+  function nodeFileDataUrl(p) {
+    try {
+      if (!p || !NODEIO || !NODEIO.fs) return "";
+      const s = String(p);
+      if (isNetPath(s)) return "";
+      const fs = NODEIO.fs;
+      let st;
+      try { st = fs.statSync(s); } catch (eSt) { return ""; }
+      if (!st || !st.isFile() || st.size <= 0 || st.size > 6 * 1024 * 1024) return "";
+      const buf = fs.readFileSync(s);
+      const m = /\.([a-z0-9]+)$/i.exec(s);
+      const ext = m ? m[1].toLowerCase() : "png";
+      const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg"
+        : ext === "webp" ? "image/webp"
+        : ext === "gif" ? "image/gif"
+        : ext === "bmp" ? "image/bmp" : "image/png";
+      return "data:" + mime + ";base64," + buf.toString("base64");
+    } catch (e) { return ""; }
+  }
   function thumbFor(item) {
     if (item._thumb) return item._thumb;                 // base64 降级方案（已缓存）
+    if (_thumbData[item.id]) return _thumbData[item.id];
     if (item.file) {
       // 真实模式：优先缩略图（小 png 秒开）。必须转 file://——
       // 裸 Windows 路径当 img.src 浏览器必然加载失败，每个卡片都会退回
@@ -454,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.15";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.19";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -623,22 +729,35 @@
     else toast("已添加入库「" + lastName + "」");
   }
 
-  // file:// 加载失败时的降级：走 ExtendScript 读 base64
-  async function loadThumbFallback(item) {
-    if (!item || item._thumb || MOCK || !hostReady) return;
+  // 缩略图兜底：file:// 失败时优先 Node 直读（毫秒级，不依赖 PS）；Node 不可用/读不到
+  // 且宿主已就绪才回落到 ExtendScript 读 base64；都拿不到返回 false（由调用方继续重试/占位）
+  async function loadThumbFallback(item, img) {
+    if (!item || MOCK) return false;
     // 保真素材是 .psd，缩略图应读同目录的 .png；没有 thumb 且是 psd 就跳过
     const src = item.thumb || item.file;
-    if (!src) return;
-    if (!item.thumb && /\.psd$/i.test(item.file || "")) return;
+    if (!src) return false;
+    if (!item.thumb && /\.psd$/i.test(item.file || "")) return false;
+    const apply = (dataUrl) => {
+      if (!dataUrl) return false;
+      _thumbData[item.id] = dataUrl;
+      if (img) {
+        img.dataset.fb = "1";
+        delete img.dataset.lastSrc;
+        delete img.dataset.queued;
+        thumbLoad(img, dataUrl, item);
+      }
+      return true;
+    };
+    if (item._thumb) return apply(item._thumb);
+    if (_thumbData[item.id]) return apply(_thumbData[item.id]);
+    const viaNode = nodeFileDataUrl(src);
+    if (viaNode) return apply(viaNode);
+    if (!hostReady) return false;
     try {
       const r = await evalScript("PSL_GetAsset('" + esc(src) + "')");
-      if (r.indexOf("DATA:") === 0) {
-        item._thumb = "data:image/png;base64," + r.slice(5);
-        saveState();
-        const img = grid.querySelector('.card[data-id="' + item.id + '"] .card-thumb');
-        if (img) { img.dataset.fb = "1"; img.src = item._thumb; }
-      }
+      if (r.indexOf("DATA:") === 0) return apply("data:image/png;base64," + r.slice(5));
     } catch (e) { /* 缩略图失败不影响主流程 */ }
+    return false;
   }
 
   async function insertItem(item) {
@@ -1323,28 +1442,165 @@
   const THUMB_LOAD_CAP = 12;   // 120px 的缩略图解码极便宜，6 张并发纯属自我限流
   const _thumbQueue = [];
   let _thumbLoading = 0;
+
+  // 缩略图加载状态机（32.3.16）：
+  //   · 加载中/排队中/失败重试中 → img 隐藏 + 卡片上显示“正在加载...”，绝不露出破图图标
+  //   · file:// 失败 → 先用 Node 直读转 dataURL（不依赖 PS/CEF，PS 忙也能立刻出图）
+  //   · 再不行按退避间隔重试；宿主就绪(full)且仍失败 → 最后一次走 PS base64 兜底
+  //   · 用尽重试 / 文件确实不存在 → 换占位图标（不是破图）
+  const THUMB_RETRY_DELAYS = [400, 1000, 2000, 4000, 8000, 12000];
+  function thumbLoadingBar(img) {
+    const w = img && img.parentNode;
+    return w && w.querySelector ? w.querySelector(".thumb-loading") : null;
+  }
+  function thumbBeginLoading(img) {
+    if (!img) return;
+    img.classList.add("thumb-pending");
+    img.classList.remove("thumb-none");
+    const ld = thumbLoadingBar(img);
+    if (ld) ld.hidden = false;
+  }
+  function thumbShowPlaceholder(img) {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    if (img._thumbTimer) { clearTimeout(img._thumbTimer); img._thumbTimer = null; }
+    delete img.dataset.lastSrc;
+    delete img.dataset.queued;
+    img.dataset.failed = "";
+    img.removeAttribute("data-src");
+    img.className = "card-thumb thumb-none";
+    img.style.visibility = "";
+    img.src = NO_THUMB_ICON;
+    const ld = thumbLoadingBar(img);
+    if (ld) ld.hidden = true;
+  }
+  // 加载失败：隐藏破图，保持“正在加载...”，依次尝试 Node 兜底 / 退避重试 / PS 兜底
+  function thumbHandleError(img, item, src) {
+    if (!img) return;
+    if (!img.parentNode) return;                 // 节点已被移除（视图缓存/重绘），重挂时会重新加载
+    img.dataset.failed = "1";
+    thumbBeginLoading(img);
+    delete img.dataset.lastSrc;
+    delete img.dataset.queued;
+    img.removeAttribute("src");                  // 关键：移除失败源，Chromium 不再显示破图图标
+    // data URL 本身都解不出来（文件损坏/不是图片）→ 直接占位，避免死循环
+    if (String(src || "").indexOf("data:") === 0) {
+      if (item) item._thumbFailed = true;
+      thumbShowPlaceholder(img);
+      return;
+    }
+    const fb = item ? (item.thumb || item.file || "") : "";
+    // ① 文件确实已被删掉：直接占位图标，不无限转圈
+    if (fb && NODEIO && NODEIO.fs && !isNetPath(fb)) {
+      try {
+        if (!NODEIO.fs.existsSync(String(fb))) {
+          if (item) item._thumbFailed = true;
+          thumbShowPlaceholder(img);
+          return;
+        }
+      } catch (eEx) {}
+    }
+    // ② 立刻试 Node 直读兜底（同步、毫秒级、不经过 PS）
+    if (item && fb) {
+      const du = _thumbData[item.id] || nodeFileDataUrl(fb);
+      if (du) {
+        _thumbData[item.id] = du;
+        thumbLoad(img, du, item);
+        return;
+      }
+    }
+    // ③ 退避重试；用尽后再试一次 PS base64 兜底，仍失败才占位图标
+    const n = Number(img.dataset.retry || 0);
+    if (n >= THUMB_RETRY_DELAYS.length) {
+      if (hostReady && item) {
+        loadThumbFallback(item, img).then(function (ok) {
+          if (!ok) { if (item) item._thumbFailed = true; thumbShowPlaceholder(img); }
+        });
+      } else {
+        if (item) item._thumbFailed = true;
+        thumbShowPlaceholder(img);
+      }
+      return;
+    }
+    img.dataset.retry = String(n + 1);
+    const delay = THUMB_RETRY_DELAYS[n];
+    if (img._thumbTimer) clearTimeout(img._thumbTimer);
+    img._thumbTimer = setTimeout(function () {
+      img._thumbTimer = null;
+      if (!img.parentNode || !img.classList.contains("thumb-pending")) return;
+      // 每次重试前都再探一次 Node（文件可能刚同步/生成好）
+      const f2 = item ? (item.thumb || item.file || "") : "";
+      if (item && f2) {
+        const du2 = _thumbData[item.id] || nodeFileDataUrl(f2);
+        if (du2) { _thumbData[item.id] = du2; thumbLoad(img, du2, item); return; }
+      }
+      thumbLoad(img, src, item);
+    }, delay);
+  }
   function thumbLoadNext() {
     while (_thumbLoading < THUMB_LOAD_CAP && _thumbQueue.length) {
       const job = _thumbQueue.shift();
       const img = job.img;
+      if (!img) continue;
       delete img.dataset.queued;
+      if (!img.parentNode) continue;
       // 已经在显示同一张图 → 不再重复解码（DOM 缓存复用时会大量走到这里）
-      if (img.dataset.lastSrc === job.src && img.getAttribute("src")) continue;
+      if (img.dataset.lastSrc === job.src && img.getAttribute("src") && !img.classList.contains("thumb-pending")) continue;
       _thumbLoading++;
       // 用 onload/onerror 属性而不是 addEventListener：同一张 img 反复入队
-      // （补生成缩略图后替换）不会累积重复监听
-      img.onload = img.onerror = function () { _thumbLoading--; thumbLoadNext(); };
+      // （补生成缩略图后替换）不会累积重复监听；onload/onerror 各自独立处理
+      img.onload = function () {
+        _thumbLoading--;
+        if (img._thumbTimer) { clearTimeout(img._thumbTimer); img._thumbTimer = null; }
+        img.dataset.retry = "";
+        img.dataset.failed = "";
+        delete img.dataset.fb;
+        img.classList.remove("thumb-pending");
+        img.classList.remove("thumb-none");
+        const ld = thumbLoadingBar(img);
+        if (ld) ld.hidden = true;
+        thumbLoadNext();
+      };
+      img.onerror = function () {
+        _thumbLoading--;
+        thumbHandleError(img, job.item || img._thumbItem, job.src);
+        thumbLoadNext();
+      };
       img.dataset.lastSrc = job.src;
+      thumbBeginLoading(img);
       img.src = job.src;
     }
   }
-  function thumbLoad(img, src) {
+  function thumbLoad(img, src, item) {
     if (!img || !src) return;
-    if (img.dataset.lastSrc === src && img.getAttribute("src")) return;   // 已在显示
-    if (img.dataset.queued === src) return;                               // 同源已在队列
+    if (item) img._thumbItem = item;
+    img._thumbSrc = src;
+    if (img.dataset.lastSrc === src && img.getAttribute("src") && !img.classList.contains("thumb-pending")) return;   // 已在显示
+    if (img.dataset.queued === src) return;                                                                        // 同源已在队列
     img.dataset.queued = src;
-    _thumbQueue.push({ img: img, src: src });
+    thumbBeginLoading(img);
+    _thumbQueue.push({ img: img, src: src, item: item || img._thumbItem });
     thumbLoadNext();
+  }
+  // 宿主/PS 就绪后：把还在等或已失败待重试的缩略图立刻再催一遍，不用等下一次重绘
+  function wakePendingThumbs() {
+    if (!grid) return;
+    const imgs = grid.querySelectorAll("img.card-thumb.thumb-pending");
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
+      if (img.getAttribute("src") || img.dataset.queued) continue;
+      const item = img._thumbItem;
+      const src = img._thumbSrc || img.dataset.src || (item ? thumbFor(item) : "");
+      if (!src) continue;
+      if (img._thumbTimer) { clearTimeout(img._thumbTimer); img._thumbTimer = null; }
+      if (item) {
+        const f = item.thumb || item.file || "";
+        const du = _thumbData[item.id] || (f ? nodeFileDataUrl(f) : "");
+        if (du) { _thumbData[item.id] = du; thumbLoad(img, du, item); continue; }
+      }
+      if (img.dataset.failed === "1") { delete img.dataset.lastSrc; thumbLoad(img, src, item); }
+    }
   }
   function getLazyObserver() {
     // 老 CEP（Chromium <51）没 IntersectionObserver，返回 null 让卡片走立即加载分支
@@ -1354,8 +1610,9 @@
         for (const e of entries) {
           if (!e.isIntersecting) continue;
           const img = e.target;
-          const src = img.dataset.src;
-          if (src) thumbLoad(img, src);      // 入队限并发，而不是一次性全部设 src
+          const it = img._thumbItem;
+          const src = (it && thumbFor(it)) || img.dataset.src;
+          if (src) thumbLoad(img, src, it);  // 入队限并发，而不是一次性全部设 src
           lazyObserver.unobserve(img);     // 加载过就不再观察
         }
       }, { root: grid, rootMargin: "400px 0px" });
@@ -1482,24 +1739,52 @@
     });
   }
 
-  // 处理一条补图任务：先 Node（via=node，快），失败再回落 PS（via=ps，慢）
+  // 处理一条补图任务：先 Node（via=node，快，不依赖 PS），Node 拿不到且宿主未就绪时
+  // 先挂起（via=wait，等 hostReady 后再走 PS 兜底），最后才回落 PS（via=ps，慢）
+  const _deferredThumbs = [];
   function genOne(it) {
     // 网络盘素材：补图要么开网络 PSD（极慢），要么同步 stat 卡面板，直接跳过
     if (isNetPath(it.file)) return Promise.resolve({ path: "", via: "node" });
     return nodeEnsureThumb(it).then((p) => {
       if (p) return { path: p, via: "node" };
+      if (!hostReady) return { path: "", via: "wait" };
       return evalScript("PSL_EnsureThumb('" + esc(it.file) + "')").then((r) => {
         return { path: r.indexOf("OK:") === 0 ? r.slice(3) : "", via: "ps" };
       }).catch(() => ({ path: "", via: "ps" }));
     });
   }
 
+  // 补图失败：若卡片还在“正在加载...”，换成占位图标（不是破图），并记住本会话不再重试
+  function applyNoThumb(it) {
+    if (!it) return;
+    it._thumbFailed = true;
+    // 清掉视图缓存里可能仍处于“正在加载”的旧节点，下次渲染按 _thumbFailed 直接出占位图标
+    try { cacheClearAll(); } catch (e) {}
+    if (!grid) return;
+    const img = grid.querySelector('.card[data-id="' + it.id + '"] .card-thumb');
+    if (img && img.classList.contains("thumb-pending")) thumbShowPlaceholder(img);
+  }
+
   function applyGeneratedThumb(it, path) {
     it.thumb = path;
+    delete it._thumbFailed;
+    delete _thumbData[it.id];
     saveState();
     scheduleIndexWrite();
     const img = grid.querySelector('.card[data-id="' + it.id + '"] .card-thumb');
-    if (img) { img.dataset.fb = "1"; img.className = "card-thumb"; thumbLoad(img, fileUrl(it.thumb)); }
+    if (img) {
+      const u = fileUrl(it.thumb);
+      img._thumbItem = it;
+      img._thumbSrc = u;
+      img.dataset.src = u;
+      delete img.dataset.fb;
+      delete img.dataset.lastSrc;
+      delete img.dataset.queued;
+      img.dataset.retry = "";
+      img.classList.remove("thumb-none");
+      thumbBeginLoading(img);
+      thumbLoad(img, u, it);
+    }
   }
 
   function thumbGenNext() {
@@ -1508,6 +1793,8 @@
     const it = _genQueue.shift();
     genOne(it).then((r) => {
       if (r.path) applyGeneratedThumb(it, r.path);
+      else if (r.via === "wait") _deferredThumbs.push(it);
+      else applyNoThumb(it);
       _genBusy = false;
       if (!_genQueue.length) return;
       // Node 链路纯本地读，几乎瞬时；回落 PS 的那一条要等 1 秒，别打断用户做图
@@ -1517,12 +1804,21 @@
       if (_genQueue.length) setTimeout(thumbGenNext, 200);
     });
   }
+  // hostReady 后：把之前因 PS 未就绪挂起的补图任务重新入队走 PS 兜底
+  function flushDeferredThumbs() {
+    if (!hostReady || !_deferredThumbs.length) return;
+    const arr = _deferredThumbs.splice(0);
+    for (const it of arr) { it._thumbQueued = false; }
+    for (const it of arr) ensureThumbs([it]);
+  }
   function ensureThumbs(items) {
-    if (MOCK || !hostReady) return;
+    if (MOCK) return;
+    // Node 直读 PSD 内嵌图完全不经过 PS：就算 hostReady 还没就绪也先补图，不等 PS 握手；
+    // 只有 Node 补不出来、需要回落 PSL_EnsureThumb（在 PS 里开文档）时才要求 hostReady
     for (const it of items) {
-      if (it._thumbQueued || it.thumb || !it.file) continue;
+      if (it._thumbQueued || it.thumb || it._thumbFailed || !it.file) continue;
       if (!/\.psd$/i.test(it.file)) continue;
-      it._thumbQueued = true;   // 入队即标记：本次会话不再重复排队（失败也不重试）
+      it._thumbQueued = true;   // 入队即标记：本次会话不再重复排队（失败走占位图标）
       _genQueue.push(it);
     }
     thumbGenNext();
@@ -1641,7 +1937,10 @@
     const imgs = grid.querySelectorAll("img.card-thumb[data-src]");
     for (let i = 0; i < imgs.length; i++) {
       const img = imgs[i];
-      if (!img.getAttribute("src")) lazy.observe(img);   // 已加载的不再观察
+      // 已加载成功的不再观察；仍在“正在加载...”或还没 src 的（含之前失败的）重新挂观察
+      if (img.classList.contains("thumb-pending") || !img.getAttribute("src")) {
+        if (!img.dataset.queued) lazy.observe(img);
+      }
     }
   }
 
@@ -2028,7 +2327,7 @@
       '</button>' +
       starBtn +
       badge +
-      '<div class="thumb-wrap"><img class="card-thumb" alt="' + escapeHtml(it.name) + '" draggable="false" /></div>' +
+      '<div class="thumb-wrap"><span class="thumb-loading">正在加载...</span><img class="card-thumb" alt="' + escapeHtml(it.name) + '" draggable="false" /></div>' +
       missingOverlay +
       '<div class="card-meta">' +
         '<div class="card-name" title="' + escapeHtml(it.name) + '">' + escapeHtml(it.name) + '</div>' +
@@ -2038,25 +2337,24 @@
 
     const img = card.querySelector(".card-thumb");
     img.decoding = "async";   // 解码不阻塞主线程（Chromium 64+；老 CEP 忽略）
+    img._thumbItem = it;
     if (thumb) {
-      // file:// 读不到时自动降级到 base64
-      img.addEventListener("error", () => {
-        if (img.dataset.fb) return;
-        img.dataset.fb = "1";
-        loadThumbFallback(it);
-      });
+      // 加载失败统一由缩略图队列的 onerror 处理（隐藏破图 → Node 直读兜底 → 退避重试 → 占位图标）
       // 懒加载：进视口才真正加载图片。老版本 CEP（无 IntersectionObserver）直接加载。
       if (lazy) {
         img.dataset.src = thumb;
+        thumbBeginLoading(img);       // 视口内/外都先显示“正在加载...”，不露空图/破图
         lazy.observe(img);
       } else {
-        thumbLoad(img, thumb);   // 老 CEP 也走并发队列，避免一次解码几十张大图
+        thumbLoad(img, thumb, it);    // 老 CEP 也走并发队列，避免一次解码几十张大图
       }
+    } else if (!MOCK && /\.psd$/i.test(it.file || "") && !it._thumbFailed) {
+      // 无缩略图（缺 _t.png 的 psd）：显示“正在加载...”，后台补生成成功后换成真图；
+      // 补图失败/不可补时 applyNoThumb 会换回占位图标（不是破图）
+      thumbBeginLoading(img);
     } else {
-      // 无缩略图（缺 _t.png 的 psd）：显示占位图标，不阻塞懒加载队列；
-      // 后台 ensureThumbs 补生成成功后会换成真图
-      img.className = "card-thumb thumb-none";
-      img.src = NO_THUMB_ICON;
+      // 明确没有预览（文件已删/网络盘跳过/补图失败）：占位图标
+      thumbShowPlaceholder(img);
     }
 
     card.querySelector(".card-menu").addEventListener("click", (e) => {
@@ -3987,11 +4285,12 @@
     }, 180);
   });
 
-  // 主题选择：点选即实时预览，关闭/保存时落地
+  // 主题选择：点选即即时预览 + 立刻落盘（设置面板没有保存按钮，不存重启就回默认）
   themeGrid.querySelectorAll(".theme-chip").forEach((el) => {
     el.addEventListener("click", () => {
       const key = el.dataset.theme;
       settings.theme = key;
+      saveSettings();
       markThemeChips(key);
       applyPresetTheme(key);   // 即时预览
     });
@@ -4157,13 +4456,29 @@
     saveSettings();
   });
 
-  // 远程路径：失焦即存，不用等保存
-  setRemote.addEventListener("change", () => {
+  // 远程路径：输入即防抖落盘（防止打完字没点别处直接关面板/PS，change 事件不触发就丢），
+  // 失焦/回车时立即再存一次
+  let _remoteSaveTimer = null;
+  function persistRemoteInput() {
     const v = String(setRemote.value || "").trim();
-    if (v === String(settings.remotePath || "")) return;
+    if (v === String(settings.remotePath || "")) return false;
     settings.remotePath = v;
     saveSettings();
-    setRemoteStatus("");
+    return true;
+  }
+  setRemote.addEventListener("input", () => {
+    clearTimeout(_remoteSaveTimer);
+    _remoteSaveTimer = setTimeout(() => { try { persistRemoteInput(); } catch (e) {} }, 300);
+  });
+  setRemote.addEventListener("change", () => {
+    clearTimeout(_remoteSaveTimer);
+    if (persistRemoteInput()) setRemoteStatus("");
+  });
+  setRemote.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      clearTimeout(_remoteSaveTimer);
+      if (persistRemoteInput()) setRemoteStatus("");
+    }
   });
 
   /* ============================================================
@@ -4262,16 +4577,370 @@
     }
   }
 
-  // SMB / UNC：JSX 端枚举远程分类并复制新增/更新的文件
+  /* ---------- 远程素材库同步（Node 直连，32.3.19） ----------
+     旧链路在 ExtendScript 里同步跑：① 每个素材都 _pslFindThumb 枚举一次远程目录 → O(N²) 次 SMB 请求；
+     ② 远程索引指纹(mtime:size) 与本地指纹对比，本地复制后 mtime 变成复制时间永远对不上 → 等于每次都全量校验；
+     ③ 全程占用 PS 主线程，PS 卡死、面板只能轮询进度文件；evalScript 还有 120 秒超时。
+     新链路：面板 Node 异步读写远程（不经过 PS 主线程）：
+       1) 先校验：优先读远程 .mu_index.json，没有才列远程目录；每条素材与本地同步清单
+          .mu_sync_manifest.json（记录上次同步的远程指纹）对比，再核对本地文件存在且大小一致；
+       2) 只把有差异的素材加入待更新队列（先校验完再开始复制）；
+       3) 流式复制（先写 .mumu_tmp 再改名，失败不破坏旧文件），主文件 + 配套缩略图/meta 一起更新；
+       4) 同步清单与远程索引指纹保持一致，下次同样的库校验秒过。
+     Node 不可用时回落 PSL_SyncRemoteSmb（JSX 端也已修掉 O(N²)）。 */
+  function nodeRemotePath(root) {
+    let r = String(root || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!r) return "";
+    const mac = /mac|iphone|ipad/i.test((typeof navigator !== "undefined" && (navigator.platform || navigator.userAgent)) || "");
+    if (!mac && r.indexOf("//") === 0) return r.replace(/\//g, "\\");   // Windows UNC：\\server\share\...
+    return r;
+  }
+  async function nodeSyncRemote(remoteRoot, localRoot) {
+    const fs = NODEIO && NODEIO.fs, pt = NODEIO && NODEIO.path;
+    if (!fs || !pt || typeof fs.createReadStream !== "function" || typeof fs.readdir !== "function") {
+      return "ERR:NodeUnsupported";
+    }
+    const rf = nodeRemotePath(remoteRoot);
+    const locBase = String(localRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!rf) return "ERR:无法访问远程路径（路径为空）";
+    if (!locBase) return "ERR:本地素材根目录不可用";
+
+    const pReaddir = (d) => new Promise((resolve, reject) => {
+      try {
+        fs.readdir(d, { withFileTypes: true }, (err, list) => {
+          if (err) return reject(err);
+          const out = [];
+          for (const de of (list || [])) {
+            if (typeof de === "string") out.push({ name: de, isDir: null });
+            else out.push({ name: de.name, isDir: (typeof de.isDirectory === "function" ? de.isDirectory() : null) });
+          }
+          resolve(out);
+        });
+      } catch (eOpt) {
+        try {
+          fs.readdir(d, (err, list) => {
+            if (err) return reject(err);
+            resolve((list || []).map((n) => ({ name: n, isDir: null })));
+          });
+        } catch (e2) { reject(e2); }
+      }
+    });
+    const pStat = (p) => new Promise((resolve, reject) => { fs.stat(p, (e, st) => e ? reject(e) : resolve(st)); });
+    const pReadFile = (p) => new Promise((resolve, reject) => { fs.readFile(p, "utf8", (e, s) => e ? reject(e) : resolve(s)); });
+    const pWriteFile = (p, d) => new Promise((resolve, reject) => { fs.writeFile(p, d, "utf8", (e) => e ? reject(e) : resolve()); });
+    const pRename = (a, b) => new Promise((resolve, reject) => { fs.rename(a, b, (e) => e ? reject(e) : resolve()); });
+    const pUnlink = (p) => new Promise((resolve) => { try { fs.unlink(p, () => resolve()); } catch (e) { resolve(); } });
+    // 流式复制：先写临时文件再改名，复制中途失败/断网不会留下半截文件
+    function nodeCopyFile(src, dst) {
+      return new Promise((resolve, reject) => {
+        const tmp = dst + ".mumu_tmp";
+        let done = false, rs, ws;
+        const fail = (e) => {
+          if (done) return;
+          done = true;
+          try { rs && rs.destroy(); } catch (x) {}
+          try { ws && ws.destroy(); } catch (x) {}
+          try { fs.unlink(tmp, function () {}); } catch (x) {}
+          reject(e);
+        };
+        try {
+          rs = fs.createReadStream(src);
+          ws = fs.createWriteStream(tmp);
+        } catch (e) { return fail(e); }
+        rs.on("error", fail);
+        ws.on("error", fail);
+        // 用 close 而不是 finish：Windows 上 finish 时文件句柄可能还没释放，紧接着 rename 会偶发 EBUSY
+        ws.on("close", function () { if (done) return; done = true; resolve(); });
+        rs.pipe(ws);
+      }).then(function () {
+        return new Promise((resolve, reject) => {
+          fs.rename(tmp, dst, function (e) {
+            if (!e) return resolve();
+            // Windows 上目标已存在时 rename 可能失败：先删旧文件再改名
+            try { fs.unlink(dst, function () { fs.rename(tmp, dst, (e2) => e2 ? reject(e2) : resolve()); }); }
+            catch (eU) { reject(eU); }
+          });
+        });
+      }).catch(function (e) { try { fs.unlink(tmp, function () {}); } catch (x) {} throw e; });
+    }
+
+    // 远程分类清单（根目录层级列表；没权限/路径错直接报错）
+    let rootEntries;
+    try { rootEntries = await pReaddir(rf); }
+    catch (eRoot) { return "ERR:无法访问远程路径（" + (eRoot && eRoot.code ? eRoot.code : eRoot.message) + "）"; }
+    const catNames = [];
+    for (const de of rootEntries) {
+      if (!de.name || de.name.charAt(0) === "." || de.name === TRASH_DIR) continue;
+      let isDir = de.isDir;
+      if (isDir === null) { try { isDir = (await pStat(pt.join(rf, de.name))).isDirectory(); } catch (e) { continue; } }
+      if (isDir) catNames.push(de.name);
+    }
+
+    // 先校验：收集远程素材清单（relKey → {cat,name,rfAbs,remoteFp,remoteSize,remoteMtime,thumbName,metaName,meta}）
+    setSyncProgress(0, "正在校验远程素材…");
+    let entries = [];
+    let remoteIndex = null;
+    try {
+      const o = JSON.parse(await pReadFile(pt.join(rf, ".mu_index.json")));
+      if (o && Array.isArray(o.items)) remoteIndex = o;
+    } catch (eIdx) {}
+
+    if (remoteIndex) {
+      for (const e of remoteIndex.items) {
+        if (!e || !e.file) continue;
+        const parts = String(e.file).replace(/\\/g, "/").split("/");
+        if (parts.length < 2) continue;
+        const name = parts.pop();
+        const cat = parts.pop();
+        if (!name || !cat || cat.charAt(0) === "." || cat === TRASH_DIR) continue;
+        const low = name.toLowerCase();
+        if (!isAssetName(low)) continue;
+        const dot = name.lastIndexOf(".");
+        const base = dot > 0 ? name.substring(0, dot) : name;
+        let thumbName = "";
+        if (e.thumb) {
+          const tp = String(e.thumb).replace(/\\/g, "/").split("/");
+          thumbName = tp[tp.length - 1] || "";
+        }
+        let fp = String(e.fp || "");
+        const fm = /^(\d+):(\d+)$/.exec(fp);
+        if (!fm) fp = "";
+        entries.push({
+          cat: cat, name: name, base: base,
+          rfAbs: pt.join(rf, cat, name),
+          remoteFp: fp,
+          remoteSize: fm ? Number(fm[2]) : Number(e.size || 0),
+          remoteMtime: fm ? Number(fm[1]) : 0,
+          thumbName: thumbName,
+          metaName: base + ".meta.json",
+          meta: { kind: e.kind || "", name: e.name || "", createdAt: e.createdAt || 0, star: e.star ? 1 : 0 },
+          hasMeta: true
+        });
+      }
+    } else {
+      // 远程没有索引（或索引损坏）：列目录 + 按文件名规则配对缩略图（每个分类只列一次，绝不 O(N²)）
+      for (const cat of catNames) {
+        let list;
+        try { list = await pReaddir(pt.join(rf, cat)); } catch (e) { continue; }
+        const names = [];
+        for (const de of list) {
+          if (de.isDir === true || !de.name || de.name.charAt(0) === ".") continue;
+          names.push(de.name);
+        }
+        const nameSet = {}, psdStems = {}, psdPrefix = {}, thumbPrefix = {};
+        for (const nm of names) {
+          const low = nm.toLowerCase();
+          nameSet[low] = 1;
+          if (low.length > 4 && low.lastIndexOf(".psd") === low.length - 4) {
+            const stem = nm.substring(0, nm.length - 4);
+            psdStems[stem.toLowerCase()] = 1;
+            const pm = /^(.+)_(\d+)$/.exec(stem);
+            if (pm) {
+              const pk = pm[1].toLowerCase();
+              if (!psdPrefix[pk]) psdPrefix[pk] = {};
+              psdPrefix[pk][pm[2]] = 1;
+            }
+          } else if (low.length > 4 && low.lastIndexOf(".png") === low.length - 4) {
+            const mp = /^(.+)_t_(\d+)$/.exec(nm.substring(0, nm.length - 4));
+            if (mp) {
+              const tk = (mp[1] + "_t_").toLowerCase();
+              if (!thumbPrefix[tk]) thumbPrefix[tk] = {};
+              thumbPrefix[tk][mp[2]] = nm;
+            }
+          }
+        }
+        const isThumbOfPsd = (pngName) => {
+          const low = pngName.toLowerCase();
+          if (low.lastIndexOf(".png") !== low.length - 4) return false;
+          const stem = pngName.substring(0, pngName.length - 4);
+          if (/_t$/.test(stem)) return !!psdStems[stem.substring(0, stem.length - 2).toLowerCase()];
+          const m2 = /^(.+)_t_(\d+)$/.exec(stem);
+          if (m2) { const o = psdPrefix[m2[1].toLowerCase()]; return !!(o && Object.keys(o).length); }
+          return false;
+        };
+        const findThumb = (base0) => {
+          if (nameSet[(base0 + "_t.png").toLowerCase()]) return base0 + "_t.png";
+          const m2 = /^(.+)_(\d+)$/.exec(base0);
+          if (!m2) return "";
+          const map = thumbPrefix[(m2[1] + "_t_").toLowerCase()];
+          if (!map) return "";
+          if (map[m2[2]]) return map[m2[2]];
+          const ks = Object.keys(map);
+          return ks.length ? map[ks[0]] : "";
+        };
+        for (const nm of names) {
+          const low = nm.toLowerCase();
+          if (!isAssetName(low)) continue;
+          if (isThumbOfPsd(nm)) continue;
+          const dot = nm.lastIndexOf(".");
+          const base = dot > 0 ? nm.substring(0, dot) : nm;
+          const rfAbs = pt.join(rf, cat, nm);
+          let st;
+          try { st = await pStat(rfAbs); } catch (e) { continue; }
+          if (!st.isFile()) continue;
+          entries.push({
+            cat: cat, name: nm, base: base, rfAbs: rfAbs,
+            remoteFp: Math.floor(st.mtimeMs) + ":" + st.size,
+            remoteSize: st.size, remoteMtime: Math.floor(st.mtimeMs),
+            thumbName: findThumb(base), metaName: base + ".meta.json",
+            meta: null, hasMeta: false
+          });
+        }
+      }
+    }
+
+    // 读本地同步清单（记住上次成功同步的远程指纹，避免每次把“复制时间≠远程 mtime”误判成更新）
+    const manifestPath = pt.join(locBase, ".mu_sync_manifest.json");
+    let manifest = { v: 1, remote: remoteRoot, files: {} };
+    try {
+      const mo = JSON.parse(await pReadFile(manifestPath));
+      if (mo && typeof mo === "object" && String(mo.remote || "") === String(remoteRoot) && mo.files && typeof mo.files === "object") manifest = mo;
+    } catch (eM) {}
+    const oldFiles = manifest.files || {};
+    const newFiles = {};
+    const toCopy = [];
+    let failed = 0, skipped = 0;
+
+    for (const e of entries) {
+      const key = (e.cat + "/" + e.name).toLowerCase();
+      const lfAbs = pt.join(locBase, e.cat, e.name);
+      if (!e.remoteFp) {
+        try {
+          const rst = await pStat(e.rfAbs);
+          e.remoteFp = Math.floor(rst.mtimeMs) + ":" + rst.size;
+          e.remoteSize = rst.size;
+          e.remoteMtime = Math.floor(rst.mtimeMs);
+        } catch (eSt) { failed++; if (oldFiles[key]) newFiles[key] = oldFiles[key]; continue; }
+      }
+      let lst = null;
+      try { const st = await pStat(lfAbs); if (st && st.isFile()) lst = st; } catch (eLs) {}
+      let needCopy = false;
+      let isNew = false;
+      if (!lst) {
+        needCopy = true; isNew = true;
+      } else {
+        const oldFp = oldFiles[key];
+        if (oldFp) {
+          // 有同步记录：远程指纹变了，或本地文件大小与记录不一致 → 重新拉
+          if (String(oldFp) !== String(e.remoteFp)) needCopy = true;
+          else if (e.remoteSize > 0 && lst.size !== e.remoteSize) needCopy = true;
+        } else {
+          // 首次升级/新文件没有同步记录：本地已有且大小一致、修改时间不早于远程 → 视为早已同步，只补登记
+          if (!(lst.size === e.remoteSize && Math.floor(lst.mtimeMs) >= (e.remoteMtime || 0))) needCopy = true;
+        }
+      }
+      if (needCopy) {
+        toCopy.push({ e: e, lfAbs: lfAbs, key: key, isNew: isNew });
+      } else {
+        newFiles[key] = e.remoteFp;
+        skipped++;
+      }
+    }
+
+    // 校验完成后再更新：只复制有差异的文件
+    let added = 0, updated = 0;
+    const changedLines = [];
+    const totalCopy = toCopy.length;
+    if (!totalCopy) setSyncProgress(100, "校验完成：全部 " + entries.length + " 个素材已是最新，无需更新");
+    for (let ci = 0; ci < totalCopy; ci++) {
+      const job = toCopy[ci];
+      const e = job.e;
+      setSyncProgress(Math.round(ci / totalCopy * 100),
+        "校验完成，正在更新 " + (ci + 1) + "/" + totalCopy + "：" + e.cat + "/" + e.name + "（跳过 " + skipped + " 个）");
+      try {
+        const localCatDir = pt.join(locBase, e.cat);
+        try { if (!fs.existsSync(localCatDir)) fs.mkdirSync(localCatDir); } catch (eMk) {}
+        await nodeCopyFile(e.rfAbs, job.lfAbs);
+        // 配套缩略图：本地没有，或远程更小才复制（保留较小预览图的既有规则）
+        let localThumb = "";
+        if (e.thumbName) {
+          const rThumb = pt.join(rf, e.cat, e.thumbName);
+          const lThumb = pt.join(locBase, e.cat, e.thumbName);
+          try {
+            const rst = await pStat(rThumb);
+            let ltSt = null;
+            try { ltSt = await pStat(lThumb); } catch (eT1) {}
+            if (!ltSt || rst.size < ltSt.size) await nodeCopyFile(rThumb, lThumb);
+            localThumb = _nrm(lThumb);
+          } catch (eT2) {
+            try { if (fs.existsSync(lThumb)) localThumb = _nrm(lThumb); } catch (eT3) {}
+          }
+        }
+        // 配套 meta.json
+        if (e.metaName) {
+          try {
+            const rMeta = pt.join(rf, e.cat, e.metaName);
+            const rst = await pStat(rMeta);
+            if (rst.isFile()) await nodeCopyFile(rMeta, pt.join(locBase, e.cat, e.metaName));
+          } catch (eMt) {}
+        }
+        if (job.isNew) added++; else updated++;
+        newFiles[job.key] = e.remoteFp;
+        // 增量条目行（与扫描行同格式），面板直接解析入列免全量重建
+        const lst2 = await pStat(job.lfAbs);
+        const localFp = Math.floor(lst2.mtimeMs) + ":" + lst2.size;
+        let meta = e.meta || {};
+        if (!e.hasMeta && e.metaName) {
+          try {
+            const mo2 = JSON.parse(await pReadFile(pt.join(locBase, e.cat, e.metaName)));
+            if (mo2 && typeof mo2 === "object") meta = mo2;
+          } catch (eR2) {}
+        }
+        changedLines.push(e.cat + ":::" + _nrm(job.lfAbs) + ":::" + localThumb + ":::" +
+          (meta.kind || "") + ":::" + (meta.name || "") + ":::" + (meta.createdAt || 0) + ":::" +
+          (lst2.size || 0) + ":::" + localFp + ":::" + (meta.star ? 1 : 0));
+      } catch (eCopy) {
+        failed++;
+        // 失败时保留旧清单指纹，下次校验会继续判定为“有差异”并重试
+        if (oldFiles[job.key]) newFiles[job.key] = oldFiles[job.key];
+        console.warn("[MuMu助手] 同步复制失败:", e.cat + "/" + e.name, eCopy && eCopy.message);
+      }
+    }
+    // 落盘同步清单（原子替换）
+    try {
+      manifest.v = 1;
+      manifest.remote = remoteRoot;
+      manifest.ts = Date.now();
+      manifest.files = newFiles;
+      const mtxt = JSON.stringify(manifest);
+      const mtmp = manifestPath + ".mumu_tmp";
+      await pWriteFile(mtmp, mtxt);
+      try { await pRename(mtmp, manifestPath); }
+      catch (eRm) { await pUnlink(mtmp); await pWriteFile(manifestPath, mtxt); }
+    } catch (eMf) { console.warn("[MuMu助手] 写同步清单失败:", eMf && eMf.message); }
+
+    return "OK:added=" + added + ",updated=" + updated + ",failed=" + failed +
+      (catNames.length ? "\nCATS:" + catNames.join("\u0001") : "") +
+      (changedLines.length ? "\n" + changedLines.join("\n") : "");
+  }
+
+  // SMB / UNC：优先面板 Node 异步直连（不卡 PS）；Node 不可用/不支持时回落 JSX 端
   async function syncRemoteSmb(remoteRoot) {
     setRemoteStatus("正在连接远程素材库…");
     setSyncProgress(0, "正在连接远程素材库…");
-    startSyncPoll();
+    let res = null;
+    let viaNode = false;
+    if (NODEIO && NODEIO.fs && NODEIO.path && typeof NODEIO.fs.createReadStream === "function") {
+      try {
+        res = await nodeSyncRemote(remoteRoot, settings.assetDir);
+        viaNode = res !== "ERR:NodeUnsupported";
+      } catch (eNode) {
+        console.warn("[MuMu助手] Node 同步失败，回落 PS 脚本：", eNode && eNode.message);
+        res = null;
+      }
+    }
+    if (!viaNode) {
+      startSyncPoll();
+      try {
+        res = await evalScript(
+          "PSL_SyncRemoteSmb('" + esc(remoteRoot) + "','" + esc(settings.assetDir) + "')",
+          1800000
+        );
+      } finally {
+        stopSyncPoll();
+      }
+    }
     try {
-      const res = await evalScript(
-        "PSL_SyncRemoteSmb('" + esc(remoteRoot) + "','" + esc(settings.assetDir) + "')",
-        120000
-      );
       const m = /added=(\d+),updated=(\d+),failed=(\d+)/.exec(res);
       if (!m) throw new Error(res);
       const failedN = Number(m[3]);
@@ -5175,6 +5844,9 @@
       return;
     }
     console.log("[MuMu助手] hostscript 就绪");
+    // PS 通道一就绪：立刻唤醒等待中的缩略图重试 + 挂起的补图任务，不用等背景同步重绘
+    try { wakePendingThumbs(); } catch (eWT) {}
+    try { flushDeferredThumbs(); } catch (eFT) {}
 
     // 首次运行：把默认素材目录写入设置
     if (!settings.assetDir) {

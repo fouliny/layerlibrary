@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.15";
+var PSL_SCRIPT_VERSION = "32.3.19";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -634,12 +634,9 @@ function _pslCopyFile(srcFs, dstFs) {
     }
 }
 
-// 远程同步的缩略图覆盖规则：远程缩略图比本地小才覆盖（本地保留较小者）。
-// 目的：远程小图（已压缩 120px）覆盖本地大图；本地已压缩的小图不被远程旧大图覆盖回去。
-// 只处理 psd 配套缩略图；图片素材原图是素材本体，不参与。
-function _pslSyncRemoteThumb(remoteCatFs, localCatFs, base0) {
-    var th = _pslFindThumb(remoteCatFs, base0);
-    if (!th) return false;
+function _pslSyncRemoteThumbFile(remoteCatFs, localCatFs, thumbName) {
+    var th = new File(remoteCatFs + "/" + thumbName);
+    if (!th.exists) return false;
     var thd = new File(localCatFs + "/" + th.name);
     if (!thd.exists) {
         var lc = new Folder(localCatFs);
@@ -650,6 +647,15 @@ function _pslSyncRemoteThumb(remoteCatFs, localCatFs, base0) {
         if (th.length < thd.length) return _pslCopyFile(th.fsName, thd.fsName);
     } catch (e) {}
     return false;
+}
+
+// 远程同步的缩略图覆盖规则：远程缩略图比本地小才覆盖（本地保留较小者）。
+// 目的：远程小图（已压缩 120px）覆盖本地大图；本地已压缩的小图不被远程旧大图覆盖回去。
+// 只处理 psd 配套缩略图；图片素材原图是素材本体，不参与。
+function _pslSyncRemoteThumb(remoteCatFs, localCatFs, base0) {
+    var th = _pslFindThumb(remoteCatFs, base0);
+    if (!th) return false;
+    return _pslSyncRemoteThumbFile(remoteCatFs, localCatFs, th.name);
 }
 
 // 同步进度落盘（SMB 同步是单次桥接调用，面板侧用轮询读这个文件显示进度条）
@@ -763,6 +769,10 @@ function PSL_SyncRemoteSmb(remoteRoot, localRoot) {
             _pslWriteSyncProg("STEP:COPY|" + curCat + "|" + totalCats + "|" + cname);
             var localCat = new Folder(loc.fsName + "/" + cname);   // 用解码后的分类名，与面板/diffMap 保持一致
             var files = c.getFiles();
+            // 每个分类只建一次配对索引（32.3.19）：旧版对每个 png 调 _pslIsThumbOfPsd、
+            // 对每个 psd 调 _pslFindThumb，各自在远程 SMB 目录里再 getFiles() 一遍 → O(N²) 次网络请求，
+            // 这是「每次同步等很久、卡死」的头号元凶
+            var pairIdx = _pslBuildPairIdx(files);
             for (var j = 0; j < files.length; j++) {
                 var f = files[j];
                 if (f instanceof Folder) continue;
@@ -770,12 +780,9 @@ function PSL_SyncRemoteSmb(remoteRoot, localRoot) {
                 try { nm = decodeURI(nm); } catch (eD2) {}
                 var low = nm.toLowerCase();
                 if (!_pslIsAssetName(low)) continue;
-                if (_pslIsThumbOfPsd(c.fsName, nm)) continue;   // psd 配套缩略图不是素材
+                if (_pslIsThumbOfPsdIdx(pairIdx, nm)) continue;   // psd 配套缩略图不是素材
                 var dot0 = nm.lastIndexOf(".");
                 var base0 = dot0 > 0 ? nm.substring(0, dot0) : nm;
-                // 缩略图独立同步（与主文件解耦）：远程缩略图更小才覆盖本地
-                // （远程小图覆盖本地大图；远程大图不碰本地已压缩的小图，避免被旧大图覆盖回去）
-                try { _pslSyncRemoteThumb(c.fsName, localCat.fsName, base0); } catch (eT0) {}
                 // 索引对比快路径：本地已有相同指纹 → 跳过（不再 stat 远程文件）
                 if (diffMap) {
                     var rk2 = (cname + "/" + nm).toLowerCase();
@@ -794,6 +801,11 @@ function PSL_SyncRemoteSmb(remoteRoot, localRoot) {
                 if (!needCopy) continue;
                 var ok = _pslCopyFile(f.fsName, dst.fsName);
                 if (!ok) { failed++; continue; }
+                // 配套缩略图：只对真正要更新的素材处理（远程更小才覆盖，保留较小预览图）
+                try {
+                    var thName = _pslFindThumbIdx(pairIdx, base0);
+                    if (thName) _pslSyncRemoteThumbFile(c.fsName, localCat.fsName, thName);
+                } catch (eT0) {}
                 // 配套 meta.json
                 var mf = new File(c.fsName + "/" + base0 + ".meta.json");
                 if (mf.exists) {
