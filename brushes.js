@@ -6,6 +6,10 @@
    - 分类：宽面板左侧分组栏（和素材库分类栏同位置/同宽），窄面板收起为工具栏下拉
    - 缩略图大小滑块可调并记住
    - 点击画笔：在 PS 中切换到对应画笔
+   - 分组右键：重命名（调用 PS 原生 rename）、导出分组（裁剪 Brushes.psp 生成 .abr）、删除分组（调用 PS 原生 delete）
+   - 支持选择 .abr 文件导入到 Photoshop，导入后刷新列表并复用导入文件里的真实笔尖/描边数据
+   - 画笔卡片支持拖动排序（同一分组内），顺序自动记住
+   - 自动记住上次停留的板块（素材库 / 画笔库），下次打开仍进入同一板块
    依赖 main.js 暴露的最小桥接 window.__mumuBridge；不改素材库逻辑。
    ============================================================ */
 (function () {
@@ -21,9 +25,21 @@
   var brushGroupTrigger = document.getElementById("brushGroupTrigger");
   var brushGroupLabel = document.getElementById("brushGroupLabel");
   var brushGroupMenu = document.getElementById("brushGroupMenu");
+  var brushCtxMenu = document.getElementById("brushCtxMenu");
   var viewToggles = document.getElementById("brushViewToggles");
   var searchInput = document.getElementById("brushSearchInput");
   var refreshBtn = document.getElementById("brushRefreshBtn");
+  var importBtn = document.getElementById("brushImportBtn");
+  var brushSettingsBtn = document.getElementById("brushSettingsBtn");
+  var brushSetMask = document.getElementById("brushSetMask");
+  var brushSetSaveDir = document.getElementById("brushSetSaveDir");
+  var brushSetSaveBrowse = document.getElementById("brushSetSaveBrowse");
+  var brushSetSaveOpen = document.getElementById("brushSetSaveOpen");
+  var brushSetShared = document.getElementById("brushSetShared");
+  var brushSharedSyncBtn = document.getElementById("brushSharedSyncBtn");
+  var brushSharedOpenBtn = document.getElementById("brushSharedOpenBtn");
+  var brushSharedStatus = document.getElementById("brushSharedStatus");
+  var brushSharedSummary = document.getElementById("brushSharedSummary");
   var grid = document.getElementById("brushGrid");
   var statusEl = document.getElementById("brushStatus");
   var countEl = document.getElementById("brushCount");
@@ -42,6 +58,9 @@
   var LS_VIEWS = "mumu_brush_views_v1";
   var LS_GROUP = "mumu_brush_group_v1";
   var LS_SIZE = "mumu_brush_thumb_size_v1";
+  var LS_ORDER = "mumu_brush_order_v1";
+  var LS_MODE = "mumu_active_mode_v1";
+  var SHARED_GROUP_PREFIX = "共享 · ";
 
   var fallbackThumbUrl = "";
   var fallbackStrokeUrl = "";
@@ -50,12 +69,27 @@
     loaded: false,
     loading: false,
     selecting: false,
+    renaming: false,
+    exporting: false,
+    importing: false,
+    deleting: false,
+    publishing: false,
+    sharedSyncing: false,
+    saveDir: "",
+    sharedPath: "",
+    sharedManifest: null,
+    sharedMappings: {},
+    localAll: [],
+    sharedAll: [],
+    importedThumbSets: [],
+    ctxGroup: "",
     error: "",
     thumbError: "",
     all: [],
     groups: [],
     group: "",
     activePath: "",
+    activeKey: "",
     activeName: "",
     views: { tip: true, stroke: false, name: false },
     brushSize: SIZE_DEFAULT
@@ -68,6 +102,84 @@
     try { window.localStorage.setItem(k, v); } catch (e) {}
   }
   function groupOf(it) { return it.group || "未分组"; }
+
+  /* ---------------- 自定义排序：按分组记住拖动后的卡片顺序 ---------------- */
+  function loadOrders() {
+    try {
+      var raw = lsGet(LS_ORDER);
+      if (!raw) return {};
+      var obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object" || Object.prototype.toString.call(obj) === "[object Array]") return {};
+      return obj;
+    } catch (e) { return {}; }
+  }
+  function saveOrders(orders) {
+    try { lsSet(LS_ORDER, JSON.stringify(orders || {})); } catch (e) {}
+  }
+  function itemOrderKey(it) {
+    return String(it && it.name != null ? it.name : "");
+  }
+  function applySavedOrder(list) {
+    var orders = loadOrders();
+    var positions = {};
+    var order = [];
+    for (var i = 0; i < list.length; i++) {
+      var g = groupOf(list[i]);
+      if (!positions[g]) { positions[g] = []; order.push(g); }
+      positions[g].push(i);
+    }
+    for (var k = 0; k < order.length; k++) {
+      var grp = order[k];
+      var saved = orders[grp];
+      var pos = positions[grp];
+      if (!saved || !saved.length || pos.length < 2) continue;
+      var remain = [];
+      for (var p = 0; p < pos.length; p++) remain.push(list[pos[p]]);
+      var used = [];
+      for (var u = 0; u < remain.length; u++) used.push(false);
+      var ordered = [];
+      for (var s = 0; s < saved.length; s++) {
+        var want = String(saved[s]);
+        for (var r = 0; r < remain.length; r++) {
+          if (!used[r] && itemOrderKey(remain[r]) === want) {
+            used[r] = true;
+            ordered.push(remain[r]);
+            break;
+          }
+        }
+      }
+      for (var r2 = 0; r2 < remain.length; r2++) {
+        if (!used[r2]) ordered.push(remain[r2]);
+      }
+      for (var q = 0; q < pos.length; q++) list[pos[q]] = ordered[q];
+    }
+    return list;
+  }
+  function saveGroupOrder(group) {
+    var orders = loadOrders();
+    var keys = [];
+    for (var i = 0; i < state.all.length; i++) {
+      if (groupOf(state.all[i]) === group) keys.push(itemOrderKey(state.all[i]));
+    }
+    orders[group] = keys;
+    saveOrders(orders);
+  }
+  function removeGroupOrder(group) {
+    var orders = loadOrders();
+    if (Object.prototype.hasOwnProperty.call(orders, group)) {
+      delete orders[group];
+      saveOrders(orders);
+    }
+  }
+  function renameGroupOrder(oldLabel, newLabel) {
+    if (!oldLabel || !newLabel || oldLabel === newLabel) return;
+    var orders = loadOrders();
+    if (Object.prototype.hasOwnProperty.call(orders, oldLabel)) {
+      orders[newLabel] = orders[oldLabel];
+      delete orders[oldLabel];
+      saveOrders(orders);
+    }
+  }
 
   /* ---------------- 偏好：显示方式 / 分组 / 缩略图大小 ---------------- */
   function normalizeViews(v) {
@@ -106,6 +218,9 @@
 
     updateViewButtons();
     applyBrushSize();
+
+    var savedMode = lsGet(LS_MODE);
+    return savedMode === "brushes" ? "brushes" : "assets";
   }
 
   function saveViews() {
@@ -165,6 +280,7 @@
   /* ---------------- 模式切换 ---------------- */
   function switchMode(mode) {
     var isBrush = mode === "brushes";
+    lsSet(LS_MODE, isBrush ? "brushes" : "assets");
     document.body.classList.toggle("mode-brush", isBrush);
     brushView.hidden = !isBrush;
     var tabs = modeTabs.querySelectorAll(".mode-tab");
@@ -198,9 +314,11 @@
 
   function makeGroupRow(name, label, count) {
     var row = document.createElement("div");
-    row.className = "dd-item brush-group-item" + (state.group === name ? " active" : "");
+    var isShared = name && name.indexOf(SHARED_GROUP_PREFIX) === 0;
+    row.className = "dd-item brush-group-item" + (isShared ? " shared" : "") + (state.group === name ? " active" : "");
     row.setAttribute("data-group", name);
-    row.title = label;
+    row.setAttribute("data-shared", isShared ? "1" : "0");
+    row.title = name ? (isShared ? (label + "\n共享画笔分组（右键操作仅用于本地 Photoshop 分组）") : (label + "\n右键：重命名 / 导出 / 发布到共享 / 删除分组")) : label;
     var nm = document.createElement("span");
     nm.className = "dd-name";
     nm.textContent = label;
@@ -274,6 +392,83 @@
     brushGroupMenu.hidden = true;
   });
 
+  /* ---------------- 分组右键：重命名 / 导出 ---------------- */
+  function hideBrushCtx() {
+    if (brushCtxMenu) brushCtxMenu.hidden = true;
+    state.ctxGroup = "";
+  }
+
+  function showBrushCtx(groupLabel, x, y) {
+    if (!brushCtxMenu || !groupLabel) return;
+    state.ctxGroup = groupLabel;
+    brushCtxMenu.hidden = false;
+    var w = brushCtxMenu.offsetWidth || 178;
+    var h = brushCtxMenu.offsetHeight || 76;
+    var maxL = (window.innerWidth || 400) - w - 4;
+    var maxT = (window.innerHeight || 600) - h - 4;
+    var l = Math.max(4, Math.min(x, Math.max(4, maxL)));
+    var t = Math.max(4, Math.min(y, Math.max(4, maxT)));
+    brushCtxMenu.style.left = l + "px";
+    brushCtxMenu.style.top = t + "px";
+  }
+
+  function onBrushGroupContextMenu(e) {
+    var row = e.target && e.target.closest ? e.target.closest(".dd-item") : null;
+    if (!row) return;
+    var g = row.getAttribute("data-group");
+    if (!g) return; // 全部分组不弹右键菜单
+    if (g.indexOf(SHARED_GROUP_PREFIX) === 0) {
+      if (e.preventDefault) e.preventDefault();
+      hideBrushCtx();
+      return;
+    }
+    if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
+    hideBrushCtx();
+    if (brushGroupMenu) brushGroupMenu.hidden = true;
+    showBrushCtx(g, e.clientX || 0, e.clientY || 0);
+  }
+  if (brushSideList) brushSideList.addEventListener("contextmenu", onBrushGroupContextMenu);
+  if (brushGroupMenu) brushGroupMenu.addEventListener("contextmenu", onBrushGroupContextMenu);
+  if (brushCtxMenu) {
+    brushCtxMenu.addEventListener("contextmenu", function (e) {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+    });
+    brushCtxMenu.addEventListener("click", function (e) {
+      var item = e.target && e.target.closest ? e.target.closest(".ctx-item[data-brush-act]") : null;
+      if (!item) return;
+      var act = item.getAttribute("data-brush-act");
+      var g = state.ctxGroup;
+      hideBrushCtx();
+      if (!g) return;
+      if (act === "rename") renameBrushGroup(g);
+      else if (act === "export") exportBrushGroup(g);
+      else if (act === "publish") publishBrushGroup(g);
+      else if (act === "uploadShared") uploadBrushGroupToShared(g);
+      else if (act === "delete") deleteBrushGroup(g);
+    });
+  }
+  document.addEventListener("click", function (e) {
+    if (!brushCtxMenu || brushCtxMenu.hidden) return;
+    if (e.target && brushCtxMenu.contains && brushCtxMenu.contains(e.target)) return;
+    hideBrushCtx();
+  });
+  document.addEventListener("contextmenu", function (e) {
+    if (!brushCtxMenu || brushCtxMenu.hidden) return;
+    var t = e.target;
+    if (t && brushCtxMenu.contains && brushCtxMenu.contains(t)) return;
+    if (t && t.closest && t.closest(".brush-group-item")) return;
+    hideBrushCtx();
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e && e.key === "Escape") {
+      hideBrushCtx();
+      if (brushSetMask && !brushSetMask.hidden) closeBrushSettings();
+    }
+  });
+  window.addEventListener("resize", hideBrushCtx);
+
   /* ---------------- 读取画笔列表 ---------------- */
   function parseBrushList(raw) {
     var arr = JSON.parse(raw);
@@ -313,6 +508,10 @@
       var res = await bridge.evalScript("PSL_GetBrushPresets()", 15000);
       var raw = bridge.payload ? bridge.payload(res) : res;
       var list = parseBrushList(raw);
+      for (var li = 0; li < list.length; li++) {
+        list[li].source = "local";
+        list[li].key = localItemKey(list[li]);
+      }
 
       state.thumbError = "";
       try {
@@ -325,12 +524,12 @@
         }
       }
 
-      state.all = list;
+      applySavedOrder(list);
+      state.localAll = list;
       state.loaded = true;
-      rebuildGroups();
-      renderGrid();
+      rebuildMergedState();
       if (manual && bridge.toast) {
-        bridge.toast("已刷新画笔列表（" + list.length + " 支）");
+        bridge.toast("已刷新画笔列表（" + state.all.length + " 支）");
       }
       if (state.thumbError && bridge.toast) {
         bridge.toast("画笔缩略图读取失败：" + state.thumbError, true);
@@ -372,31 +571,1040 @@
     }
 
     // 正常情况下 Brushes.psp 的顺序/分组/名称与 Photoshop 画笔面板完全一致；
-    // 不一致时按“分组 + 名称”兜底匹配
+    // 同一会话里刚重命名分组时 PS 可能还没写回磁盘，此时分组名对不上但顺序和
+    // 画笔名仍一一对应，放宽为按顺序匹配；再不行才按“分组 + 名称”兜底匹配。
     var exact = abr.brushes.length === list.length;
+    var sameOrderByName = exact;
     if (exact) {
       for (var ci = 0; ci < list.length; ci++) {
         var cb = abr.brushes[ci];
+        if (!cb || cb.name !== list[ci].name) { exact = false; sameOrderByName = false; break; }
         var cg = cb.group ? cb.group.join(" / ") : "";
-        if (!cb || cb.name !== list[ci].name || cg !== list[ci].group) { exact = false; break; }
+        if (cg !== list[ci].group) exact = false;
       }
     }
+    var useOrder = exact || sameOrderByName;
     var byKey = {};
-    if (!exact) {
+    var nameCounts = {};
+    var diskByName = {};
+    if (!useOrder) {
       for (var bi = 0; bi < abr.brushes.length; bi++) {
         var bb = abr.brushes[bi];
         var bg = bb.group ? bb.group.join(" / ") : "";
         var key = bg + "\u0001" + bb.name;
         if (!byKey[key]) byKey[key] = bb;
+        if (bb && bb.name) nameCounts[bb.name] = (nameCounts[bb.name] || 0) + 1;
+      }
+      for (var bn = 0; bn < abr.brushes.length; bn++) {
+        var bnb = abr.brushes[bn];
+        if (bnb && bnb.name && nameCounts[bnb.name] === 1) diskByName[bnb.name] = bnb;
       }
     }
 
     for (var i = 0; i < list.length; i++) {
-      var dataBrush = exact ? abr.brushes[i] : byKey[(list[i].group || "未分组") + "\u0001" + list[i].name];
-      if (!dataBrush && !exact) dataBrush = byKey[list[i].group + "\u0001" + list[i].name];
-      list[i].thumb = renderBrushThumb(dataBrush, sampleMap);
-      list[i].strokeThumb = renderBrushStrokeThumb(dataBrush, sampleMap);
+      var dataBrush = useOrder ? abr.brushes[i] : byKey[(list[i].group || "未分组") + "\u0001" + list[i].name];
+      if (!dataBrush && !useOrder) dataBrush = byKey[list[i].group + "\u0001" + list[i].name];
+      var useSampleMap = sampleMap;
+      if (!dataBrush && state.importedThumbSets && state.importedThumbSets.length) {
+        var importedThumb = lookupImportedThumb(list[i]);
+        if (importedThumb) {
+          list[i].thumb = importedThumb.tip || fallbackThumb();
+          list[i].strokeThumb = importedThumb.stroke || fallbackStrokeThumb();
+          continue;
+        }
+      }
+      if (!dataBrush && !useOrder) {
+        // Photoshop 导入分组重名时会自动给外层加 " 2"/" 3"，去掉后缀再按分组+名称精确匹配
+        var segs = String(list[i].group || "").split(" / ");
+        if (segs.length) {
+          var stripped = /^(.*\S)\s+\d+$/.exec(segs[0]);
+          if (stripped) {
+            var normGroup = stripped[1] + (segs.length > 1 ? " / " + segs.slice(1).join(" / ") : "");
+            dataBrush = byKey[normGroup + "\u0001" + list[i].name];
+          }
+        }
+      }
+      if (!dataBrush && !useOrder && diskByName[list[i].name]) {
+        // 兼容已导入但未写入缓存的数据：按唯一画笔名回退到 Brushes.psp 里的同名画笔
+        dataBrush = diskByName[list[i].name];
+      }
+      list[i].thumb = renderBrushThumb(dataBrush, useSampleMap);
+      list[i].strokeThumb = renderBrushStrokeThumb(dataBrush, useSampleMap);
     }
+  }
+
+  function importedWrapperMatches(seg, set) {
+    var low = String(seg || "").toLowerCase();
+    if (!low) return false;
+    if (set.wrapper && low === set.wrapper) return true;
+    if (!set.base) return false;
+    if (low === set.base) return true;
+    if (low.indexOf(set.base) === 0) {
+      var rest = low.slice(set.base.length);
+      if (/^\s*\d+$/.test(rest)) return true;   // Photoshop 重名时自动加 " 2" / " 3"
+    }
+    return false;
+  }
+
+  // 刚导入/之前导入的画笔：优先用持久化/内存里的缩略图数据（当前会话里还没写回 Brushes.psp）
+  function lookupImportedThumb(item) {
+    var sets = state.importedThumbSets || [];
+    if (!sets.length) return null;
+    var grp = String(item.group || "");
+    for (var s = sets.length - 1; s >= 0; s--) {
+      var set = sets[s];
+      if (!set || !set.byKey) continue;
+      var candidates = [grp];
+      var segs = grp.split(" / ");
+      if (segs.length && importedWrapperMatches(segs[0], set)) {
+        candidates.push(segs.slice(1).join(" / "));
+      }
+      for (var c = 0; c < candidates.length; c++) {
+        var hit = set.byKey[candidates[c] + "\u0001" + item.name];
+        if (hit) return hit;
+      }
+      if (set.byName && set.byName[item.name]) return set.byName[item.name];
+    }
+    return null;
+  }
+
+  function importedThumbCachePath() {
+    try {
+      if (!bridge || !bridge.fs || !bridge.path) return "";
+      var dir = "";
+      if (typeof bridge.configDir === "function") dir = bridge.configDir();
+      if (!dir) {
+        var appdata = (typeof process !== "undefined" && process.env && process.env.APPDATA) || "";
+        if (appdata) dir = bridge.path.join(appdata, "MuMuHelper");
+      }
+      if (!dir) return "";
+      return bridge.path.join(dir, "brush-import-thumbs.json");
+    } catch (ePath) { return ""; }
+  }
+
+  function loadImportedThumbCache() {
+    try {
+      if (!bridge || !bridge.fs) return;
+      var fp = importedThumbCachePath();
+      if (!fp || !bridge.fs.existsSync(fp)) return;
+      var txt = bridge.fs.readFileSync(fp, "utf8");
+      var obj = JSON.parse(txt);
+      if (!obj || !obj.sets || !obj.sets.length) return;
+      var loaded = [];
+      for (var i = 0; i < obj.sets.length; i++) {
+        var s = obj.sets[i];
+        if (s && s.byKey && typeof s.byKey === "object") {
+          loaded.push({
+            base: String(s.base || "").toLowerCase(),
+            wrapper: String(s.wrapper || "").toLowerCase(),
+            byKey: s.byKey,
+            byName: s.byName && typeof s.byName === "object" ? s.byName : {}
+          });
+        }
+      }
+      if (loaded.length) {
+        state.importedThumbSets = loaded.slice(-8);
+      }
+    } catch (eLoad) {
+      console.warn("[MuMu助手] 读取导入画笔缩略图缓存失败:", eLoad);
+    }
+  }
+
+  function saveImportedThumbCache() {
+    try {
+      if (!bridge || !bridge.fs || !bridge.path) return;
+      var fp = importedThumbCachePath();
+      if (!fp) return;
+      var p = bridge.path, fsMod = bridge.fs;
+      var dir = p.dirname(fp);
+      try { if (!fsMod.existsSync(dir)) fsMod.mkdirSync(dir); } catch (eDir) {}
+      var sets = (state.importedThumbSets || []).slice(-8);
+      var txt = JSON.stringify({ v: 1, updatedAt: Date.now(), sets: sets });
+      var tmp = fp + ".tmp";
+      fsMod.writeFileSync(tmp, txt, "utf8");
+      try { if (fsMod.existsSync(fp)) fsMod.unlinkSync(fp); } catch (eUnlink) {}
+      try { fsMod.renameSync(tmp, fp); } catch (eRename) {
+        fsMod.copyFileSync(tmp, fp);
+        try { fsMod.unlinkSync(tmp); } catch (eTmp) {}
+      }
+    } catch (eSave) {
+      console.warn("[MuMu助手] 保存导入画笔缩略图缓存失败:", eSave);
+    }
+  }
+
+  /* ============================================================
+     共享画笔库
+     - 共享目录：manifest.json + packs/*.abr（由插件生成/维护）
+     - 本地缓存：%APPDATA%/MuMuHelper/brush-shared/{manifest.json,packs/,state.json}
+     - 同步只复制新增/变化的包；PS 中按包惰性导入、更新时替换旧受管分组
+     ============================================================ */
+  function sharedMod() { return window.MumuBrushShared || null; }
+  function sharedPlatform() { return (bridge && bridge.platform) || ""; }
+  function localItemKey(it) {
+    return "local:" + (it && it.i ? it.i : 0) + ":" + (it && (it.path || it.name) ? (it.path || it.name) : "");
+  }
+  function getSettingValue(key, fallback) {
+    try {
+      if (bridge && typeof bridge.getSetting === "function") {
+        var v = bridge.getSetting(key, fallback);
+        return v === undefined ? fallback : v;
+      }
+    } catch (eGet) {}
+    var ls = lsGet("mumu_setting_" + key);
+    return ls == null ? fallback : ls;
+  }
+  function setSettingValue(key, value) {
+    try {
+      if (bridge && typeof bridge.setSetting === "function") {
+        bridge.setSetting(key, value);
+        return;
+      }
+    } catch (eSet) {}
+    lsSet("mumu_setting_" + key, value == null ? "" : String(value));
+  }
+  function sharedCacheDir() {
+    try {
+      if (!bridge || !bridge.path) return "";
+      var dir = "";
+      if (typeof bridge.configDir === "function") dir = bridge.configDir();
+      if (!dir) {
+        var appdata = (typeof process !== "undefined" && process.env && process.env.APPDATA) || "";
+        if (appdata) dir = bridge.path.join(appdata, "MuMuHelper");
+      }
+      if (!dir) return "";
+      return bridge.path.join(dir, "brush-shared");
+    } catch (eDir) { return ""; }
+  }
+  function sharedCachePacksDir() {
+    var dir = sharedCacheDir();
+    return dir && bridge && bridge.path ? bridge.path.join(dir, "packs") : "";
+  }
+  function writeLocalJsonAtomic(fp, obj) {
+    try {
+      var fsMod = bridge.fs, p = bridge.path;
+      var dir = p.dirname(fp);
+      try { if (!fsMod.existsSync(dir)) fsMod.mkdirSync(dir); } catch (eDir2) {}
+      var txt = JSON.stringify(obj, null, 2);
+      var tmp = fp + ".tmp";
+      fsMod.writeFileSync(tmp, txt, "utf8");
+      try { if (fsMod.existsSync(fp)) fsMod.unlinkSync(fp); } catch (eUn) {}
+      try { fsMod.renameSync(tmp, fp); } catch (eRn) {
+        fsMod.writeFileSync(fp, txt, "utf8");
+        try { if (fsMod.existsSync(tmp)) fsMod.unlinkSync(tmp); } catch (eTmp) {}
+      }
+      return true;
+    } catch (eWrite) { return false; }
+  }
+  function loadSharedMappings() {
+    state.sharedMappings = {};
+    try {
+      var dir = sharedCacheDir();
+      if (!dir || !bridge || !bridge.fs || !bridge.path) return;
+      var fp = bridge.path.join(dir, "state.json");
+      if (!bridge.fs.existsSync(fp)) return;
+      var obj = JSON.parse(bridge.fs.readFileSync(fp, "utf8"));
+      if (obj && obj.mappings && typeof obj.mappings === "object") state.sharedMappings = obj.mappings;
+    } catch (eMap) { state.sharedMappings = {}; }
+  }
+  function saveSharedMappings() {
+    try {
+      var dir = sharedCacheDir();
+      if (!dir || !bridge || !bridge.fs || !bridge.path) return;
+      writeLocalJsonAtomic(bridge.path.join(dir, "state.json"), { version: 1, updatedAt: Date.now(), mappings: state.sharedMappings || {} });
+    } catch (eSaveMap) {}
+  }
+  function normalizeBrushDir(raw, label) {
+    var mod = sharedMod();
+    if (!mod) throw new Error("画笔本地文件组件未加载，请重载面板");
+    var s = String(raw == null ? "" : raw).replace(/^\s+|\s+$/g, "");
+    var lb = label || "目录";
+    if (!s) throw new Error("请先填写" + lb);
+    if (mod.isSmbUrl(s) && !mod.isWindows(sharedPlatform())) {
+      throw new Error("Mac 请先在访达挂载共享文件夹，再填写 /Volumes/… 路径（不能直接用 smb://）");
+    }
+    var root = mod.normalizeSharePath(s, sharedPlatform());
+    if (!root) throw new Error(lb + "路径无效：" + s);
+    return root;
+  }
+  function normalizeSharedRoot(raw) {
+    return normalizeBrushDir(raw, "共享位置");
+  }
+  function normalizeSaveRoot(raw) {
+    return normalizeBrushDir(raw, "画笔保存位置");
+  }
+  // 共享缓存里的包可能被复制到 packs/（源目录根目录的 .abr 也会复制到 packs/）
+  // 而画笔保存位置里的包可能在根目录或 packs/，这里统一找到真实文件
+  function resolvePackLocalPath(baseDir, pack) {
+    if (!baseDir || !pack || !pack.file || !bridge || !bridge.fs || !bridge.path) return "";
+    var direct = bridge.path.join(baseDir, pack.file);
+    if (bridge.fs.existsSync(direct)) return direct;
+    var inPacks = bridge.path.join(baseDir, "packs", bridge.path.basename(pack.file));
+    if (bridge.fs.existsSync(inPacks)) return inPacks;
+    return "";
+  }
+  function updateSharedStatus(text, ok) {
+    if (!brushSharedStatus) return;
+    brushSharedStatus.textContent = text || "";
+    brushSharedStatus.className = "remote-status" + (ok === undefined ? "" : ok ? " ok" : " err");
+  }
+  function updateSharedSummary() {
+    if (!brushSharedSummary) return;
+    var packs = (state.sharedManifest && state.sharedManifest.packs) || [];
+    if (!state.sharedPath) {
+      brushSharedSummary.textContent = "尚未填写共享位置";
+    } else if (!packs.length) {
+      brushSharedSummary.textContent = "本地缓存：暂无共享画笔";
+    } else {
+      brushSharedSummary.textContent = "本地缓存：" + packs.length + " 个画笔包 · " + state.sharedAll.length + " 支画笔";
+    }
+  }
+  function getManagedWrappers() {
+    var out = [];
+    var map = state.sharedMappings || {};
+    for (var id in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, id)) continue;
+      var w = map[id] && map[id].wrapper;
+      if (w) out.push(String(w));
+    }
+    return out;
+  }
+  function mergeVisibleLocal() {
+    var wrappers = getManagedWrappers();
+    var out = [];
+    for (var i = 0; i < state.localAll.length; i++) {
+      var it = state.localAll[i];
+      var g = String(it.group || "");
+      var hidden = false;
+      for (var w = 0; w < wrappers.length; w++) {
+        var wrap = wrappers[w];
+        if (g === wrap || g.indexOf(wrap + " / ") === 0) { hidden = true; break; }
+      }
+      if (!hidden) out.push(it);
+    }
+    return out;
+  }
+  function rebuildMergedState(opts) {
+    var visible = mergeVisibleLocal();
+    state.all = visible.concat((state.sharedAll || []).slice());
+    applySavedOrder(state.all);
+    rebuildGroups();
+    if (!opts || !opts.noRender) renderGrid();
+  }
+
+  function buildSharedItems(manifest, cacheDir) {
+    var out = [];
+    var packs = (manifest && manifest.packs) || [];
+    if (!cacheDir || !bridge || !bridge.fs || !bridge.path || !window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") return out;
+    for (var p = 0; p < packs.length; p++) {
+      var pack = packs[p];
+      if (!pack || !pack.file) continue;
+      var baseName = bridge.path.basename(pack.file);
+      var localPath = resolvePackLocalPath(cacheDir, pack);
+      if (!localPath) continue;
+      try {
+        var buf = bridge.fs.readFileSync(localPath);
+        if (!buf || !buf.byteLength) continue;
+        var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+        var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
+        if (!abr || !abr.brushes || !abr.brushes.length) continue;
+        var sampleMap = {};
+        if (abr.samples) {
+          for (var si = 0; si < abr.samples.length; si++) {
+            var sm = abr.samples[si];
+            if (sm && sm.id) sampleMap[sm.id] = sm;
+          }
+        }
+        var display = String(pack.name || baseName.replace(/\.abr$/i, ""));
+        var author = String(pack.author || "").trim();
+        var occCount = {};
+        for (var i = 0; i < abr.brushes.length; i++) {
+          var b = abr.brushes[i];
+          if (!b || !b.name) continue;
+          var inner = b.group ? b.group.join(" / ") : "";
+          var gLabel = SHARED_GROUP_PREFIX + (author ? author + " · " : "") + display;
+          if (inner && inner.toLowerCase() !== display.toLowerCase()) gLabel += " / " + inner;
+          var okey = gLabel + "\u0001" + b.name;
+          var occ = occCount[okey] || 0;
+          occCount[okey] = occ + 1;
+          out.push({
+            source: "shared",
+            key: "shared:" + pack.id + ":" + i,
+            i: 0,
+            name: String(b.name),
+            group: gLabel,
+            path: "shared:" + pack.id + ":" + i,
+            packId: pack.id,
+            packName: display,
+            packHash: pack.hash || "",
+            innerGroup: inner,
+            occ: occ,
+            thumb: renderBrushThumb(b, sampleMap),
+            strokeThumb: renderBrushStrokeThumb(b, sampleMap)
+          });
+        }
+      } catch (ePack) {
+        console.warn("[MuMu助手] 解析共享画笔包失败:", pack && pack.file, ePack);
+      }
+    }
+    return out;
+  }
+
+  function loadSharedCache() {
+    state.saveDir = String(getSettingValue("brushSaveDir", "") || "");
+    state.sharedPath = String(getSettingValue("brushSharedPath", "") || "");
+    loadSharedMappings();
+    try {
+      var dir = sharedCacheDir();
+      if (!dir || !bridge || !bridge.fs || !bridge.path) { state.sharedAll = []; return; }
+      var fp = bridge.path.join(dir, "manifest.json");
+      if (!bridge.fs.existsSync(fp)) { state.sharedAll = []; return; }
+      var manifest = JSON.parse(bridge.fs.readFileSync(fp, "utf8"));
+      if (manifest && manifest.packs && manifest.packs.length) {
+        state.sharedManifest = manifest;
+        state.sharedAll = buildSharedItems(manifest, dir);
+      } else {
+        state.sharedManifest = manifest && manifest.packs ? manifest : null;
+        state.sharedAll = [];
+      }
+      updateSharedSummary();
+    } catch (eLoadShared) {
+      console.warn("[MuMu助手] 读取共享画笔缓存失败:", eLoadShared);
+      state.sharedAll = [];
+    }
+  }
+
+  function findSharedPack(packId) {
+    var packs = (state.sharedManifest && state.sharedManifest.packs) || [];
+    for (var i = 0; i < packs.length; i++) {
+      if (packs[i] && packs[i].id === packId) return packs[i];
+    }
+    return null;
+  }
+
+  async function syncSharedBrushes(manual) {
+    if (state.sharedSyncing) return false;
+    if (!bridge || !bridge.fs || !bridge.path) {
+      var noFs = "当前环境不支持本地文件读写，无法同步共享画笔";
+      updateSharedStatus(noFs, false);
+      if (manual && bridge && bridge.toast) bridge.toast(noFs, true);
+      return false;
+    }
+    var mod = sharedMod();
+    if (!mod) {
+      var noMod = "共享画笔组件未加载，请重载面板";
+      updateSharedStatus(noMod, false);
+      if (manual && bridge.toast) bridge.toast(noMod, true);
+      return false;
+    }
+    var raw = String(state.sharedPath || "").trim();
+    if (!raw) {
+      var noPath = "请先填写共享画笔目录";
+      updateSharedStatus(noPath, false);
+      if (manual && bridge.toast) bridge.toast(noPath, true);
+      return false;
+    }
+    state.sharedSyncing = true;
+    if (brushSharedSyncBtn) {
+      brushSharedSyncBtn.disabled = true;
+      brushSharedSyncBtn.textContent = "同步中…";
+    }
+    updateSharedStatus("正在检查共享画笔…");
+    try {
+      var root = normalizeSharedRoot(raw);
+      var cacheDir = sharedCacheDir();
+      if (!cacheDir) throw new Error("无法定位本地缓存目录");
+      var prevManifest = state.sharedManifest;
+      var hashFn = (typeof bridge.hashBuffer === "function")
+        ? function (buf) { return bridge.hashBuffer(buf); }
+        : null;
+      var result = mod.syncLocalCache(bridge.fs, bridge.path, root, cacheDir, hashFn, prevManifest);
+      var newManifest = result.manifest;
+      state.sharedManifest = newManifest;
+      var packIds = {};
+      for (var pi = 0; pi < (newManifest.packs || []).length; pi++) packIds[newManifest.packs[pi].id] = true;
+
+      // 共享库里已删除的包：尝试删除此前由插件导入 PS 的受管分组，避免残留
+      var removedIds = [];
+      for (var mid in state.sharedMappings) {
+        if (!Object.prototype.hasOwnProperty.call(state.sharedMappings, mid)) continue;
+        if (!packIds[mid]) removedIds.push(mid);
+      }
+      var removedDeleted = false;
+      if (removedIds.length && bridge.evalScript) {
+        try { if (bridge.ensureHost) await bridge.ensureHost(); } catch (eHostR) {}
+        for (var ri = 0; ri < removedIds.length; ri++) {
+          var rid = removedIds[ri];
+          var rm = state.sharedMappings[rid];
+          if (rm && rm.wrapper) {
+            try {
+              await bridge.evalScript("PSL_DeleteBrushGroup('" + escJs(rm.wrapper) + "')", 15000);
+              delete state.sharedMappings[rid];
+              removedDeleted = true;
+            } catch (eDelShare) {
+              var delMsg = String((eDelShare && eDelShare.message) || eDelShare || "");
+              console.warn("[MuMu助手] 清理已移除的共享画笔分组失败:", rm.wrapper, eDelShare);
+              if (delMsg.indexOf("未找到") >= 0) delete state.sharedMappings[rid];
+            }
+          } else {
+            delete state.sharedMappings[rid];
+          }
+        }
+      }
+      saveSharedMappings();
+      state.sharedAll = buildSharedItems(newManifest, cacheDir);
+      if (removedDeleted && state.loaded) {
+        try { await loadBrushes(false); } catch (eReloadAfterDel) { rebuildMergedState(); }
+      } else {
+        rebuildMergedState();
+      }
+      updateSharedSummary();
+      var c = result.counts || {};
+      var copied = Number(c.copied) || 0;
+      var addedN = Number(c.added) || 0, updatedN = Number(c.updated) || 0, removedN = Number(c.removed) || 0;
+      var changeText = "已是最新";
+      if (copied > 0) changeText = "复制 " + copied + " 个包（新增 " + addedN + "，更新 " + updatedN + "，移除 " + removedN + "）";
+      else if (removedN > 0 || addedN > 0 || updatedN > 0) changeText = "新增 " + addedN + "，更新 " + updatedN + "，移除 " + removedN;
+      var msg = "共享画笔同步完成：" + changeText + " · 共 " + state.sharedAll.length + " 支";
+      updateSharedStatus(msg, true);
+      if (manual && bridge.toast) bridge.toast(msg);
+      return true;
+    } catch (err) {
+      var em = (err && err.message) ? err.message : String(err);
+      updateSharedStatus("同步失败：" + em, false);
+      if (manual && bridge.toast) bridge.toast("同步共享画笔失败：" + em, true);
+      return false;
+    } finally {
+      state.sharedSyncing = false;
+      if (brushSharedSyncBtn) {
+        brushSharedSyncBtn.disabled = false;
+        brushSharedSyncBtn.textContent = "同步共享画笔";
+      }
+    }
+  }
+
+  function localGroupStats(groupLabel) {
+    var order = [], counts = {};
+    for (var i = 0; i < state.localAll.length; i++) {
+      var g = groupOf(state.localAll[i]);
+      if (!counts[g]) { counts[g] = 0; order.push(g); }
+      counts[g]++;
+    }
+    return { ordinal: order.indexOf(groupLabel), count: counts[groupLabel] || 0 };
+  }
+
+  // ===== 共享画笔：电脑名身份 =====
+  function getMachineName() {
+    var name = "";
+    try {
+      if (bridge && typeof bridge.hostname === "function") name = String(bridge.hostname() || "");
+    } catch (eHost1) {}
+    if (!name) {
+      try {
+        if (typeof process !== "undefined" && process.env) name = String(process.env.COMPUTERNAME || process.env.HOSTNAME || "");
+      } catch (eHost2) {}
+    }
+    return name;
+  }
+
+  function sanitizeAuthorName(raw) {
+    var s = String(raw || "")
+      .replace(/[\u0000-\u001f\\/:*?"<>|]/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^\s+|\s+$/g, "");
+    if (s.length > 40) s = s.slice(0, 40).replace(/\s+$/g, "");
+    return s || "我的电脑";
+  }
+
+  function authorStateFile() {
+    var dir = sharedCacheDir();
+    if (!dir || !bridge || !bridge.path) return "";
+    return bridge.path.join(dir, "author.json");
+  }
+
+  function loadAuthorState() {
+    var st = { machineId: "", assignments: {} };
+    try {
+      var fp = authorStateFile();
+      if (fp && bridge.fs.existsSync(fp)) {
+        var obj = JSON.parse(bridge.fs.readFileSync(fp, "utf8"));
+        if (obj && typeof obj === "object") {
+          st.machineId = String(obj.machineId || "");
+          if (obj.assignments && typeof obj.assignments === "object") st.assignments = obj.assignments;
+        }
+      }
+    } catch (eAuthorLoad) {}
+    if (!st.machineId) st.machineId = "m-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+    return st;
+  }
+
+  function saveAuthorState(st) {
+    try {
+      var fp = authorStateFile();
+      if (fp) writeLocalJsonAtomic(fp, {
+        version: 1,
+        machineId: st.machineId,
+        assignments: st.assignments || {}
+      });
+    } catch (eAuthorSave) {}
+  }
+
+  function authorRootKey(root) {
+    return String(root || "").replace(/\\/g, "/").replace(/\/+$/g, "").toLowerCase();
+  }
+
+  // 为当前电脑分配共享目录里的作者文件夹：默认用电脑名，重名时自动追加 2、3…；结果按共享目录持久记住
+  function getAuthorFolderForRoot(root, mod, hashFn) {
+    var st = loadAuthorState();
+    var key = authorRootKey(root);
+    var packsDir = bridge.path.join(root, "packs");
+    mod.ensureDir(bridge.fs, bridge.path, packsDir);
+    function markerOwned(dirPath) {
+      try {
+        var mk = bridge.path.join(dirPath, ".mumu-owner");
+        if (bridge.fs.existsSync(mk) && String(bridge.fs.readFileSync(mk, "utf8") || "").trim() === st.machineId) return true;
+      } catch (eMarker) {}
+      return false;
+    }
+    function claimFolder(name) {
+      var dirPath = bridge.path.join(packsDir, name);
+      mod.ensureDir(bridge.fs, bridge.path, dirPath);
+      try { bridge.fs.writeFileSync(bridge.path.join(dirPath, ".mumu-owner"), st.machineId, "utf8"); } catch (eMkWrite) {}
+      st.assignments[key] = name;
+      saveAuthorState(st);
+      return name;
+    }
+    var existing = st.assignments[key] ? String(st.assignments[key]) : "";
+    if (existing) return claimFolder(existing);
+
+    var used = {};
+    try {
+      var manifest = mod.scanShared(bridge.fs, bridge.path, root, hashFn);
+      var packs = manifest && manifest.packs ? manifest.packs : [];
+      for (var mi = 0; mi < packs.length; mi++) {
+        if (packs[mi] && packs[mi].author) used[String(packs[mi].author).toLowerCase()] = true;
+      }
+    } catch (eScanAuthor) {}
+    var dirNames = [];
+    try { dirNames = bridge.fs.readdirSync(packsDir); } catch (eDirNames) {}
+    for (var di = 0; di < dirNames.length; di++) {
+      var dn = String(dirNames[di]);
+      if (!dn || /\.abr$/i.test(dn)) continue;
+      var dnPath = bridge.path.join(packsDir, dn);
+      var dnStat;
+      try { dnStat = bridge.fs.statSync(dnPath); } catch (eDnStat) { continue; }
+      if (!dnStat || !dnStat.isDirectory || !dnStat.isDirectory()) continue;
+      if (markerOwned(dnPath)) {
+        st.assignments[key] = dn;
+        saveAuthorState(st);
+        return dn;
+      }
+      used[dn.toLowerCase()] = true;
+    }
+
+    var base = sanitizeAuthorName(getMachineName());
+    for (var n = 1; n <= 99; n++) {
+      var cand = n === 1 ? base : (base + " " + n);
+      if (used[cand.toLowerCase()]) continue;
+      var candDir = bridge.path.join(packsDir, cand);
+      if (bridge.fs.existsSync(candDir)) continue;
+      try {
+        bridge.fs.mkdirSync(candDir);
+      } catch (eMkdir) {
+        if (eMkdir && eMkdir.code && eMkdir.code !== "EEXIST") throw eMkdir;
+        if (bridge.fs.existsSync(candDir)) {
+          if (markerOwned(candDir)) {
+            st.assignments[key] = cand;
+            saveAuthorState(st);
+            return cand;
+          }
+          continue;
+        }
+        throw eMkdir;
+      }
+      return claimFolder(cand);
+    }
+    var fallback = base + " " + String(st.machineId).slice(-4);
+    return claimFolder(fallback);
+  }
+
+  async function buildGroupAbrData(groupLabel) {
+    if (bridge.ensureHost) { try { await bridge.ensureHost(); } catch (eHostBuild) {} }
+    var pathRes = await bridge.evalScript("PSL_GetBrushDataPath()", 8000);
+    var dataPath = bridge.payload ? bridge.payload(pathRes) : pathRes;
+    if (!dataPath) throw new Error("没有找到 Photoshop 画笔数据文件");
+    var buf = bridge.fs.readFileSync(dataPath);
+    if (!buf || !buf.byteLength) throw new Error("画笔数据文件为空");
+    var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+    var stats = localGroupStats(groupLabel);
+    var parts = String(groupLabel).split(" / ");
+    var displayName = parts[parts.length - 1] || groupLabel;
+    var built = window.MumuBrushAbr.buildGroupAbr(bytes, groupLabel, {
+      groupOrdinal: stats.ordinal,
+      brushCount: stats.count,
+      displayName: displayName
+    });
+    return { built: built, displayName: displayName };
+  }
+
+  async function publishBrushGroup(groupLabel) {
+    if (!groupLabel || state.publishing) return;
+    if (!bridge || !bridge.evalScript || !bridge.fs || !bridge.path) {
+      if (bridge && bridge.toast) bridge.toast("保存到画笔库需要面板桥接与本地文件权限", true);
+      return;
+    }
+    if (!window.MumuBrushAbr || typeof window.MumuBrushAbr.buildGroupAbr !== "function") {
+      if (bridge.toast) bridge.toast("画笔导出组件未加载，请重载面板", true);
+      return;
+    }
+    var raw = "";
+    try { if (brushSetSaveDir) persistBrushSaveDir(); } catch (ePersistBeforePublish) {}
+    raw = String(state.saveDir || "").trim();
+    if (!raw) {
+      if (bridge.toast) bridge.toast("请先在画笔库设置里选择「画笔保存位置」", true);
+      return;
+    }
+    state.publishing = true;
+    try {
+      var root = normalizeSaveRoot(raw);
+      var mod = sharedMod();
+      if (!mod) throw new Error("画笔本地文件组件未加载，请重载面板");
+      mod.ensureDir(bridge.fs, bridge.path, root);
+      if (!bridge.fs.existsSync(root)) throw new Error("画笔保存位置不可用或无法创建：" + root);
+      var builtInfo = await buildGroupAbrData(groupLabel);
+      var built = builtInfo.built;
+      var displayName = builtInfo.displayName;
+      var packsDir = bridge.path.join(root, "packs");
+      mod.ensureDir(bridge.fs, bridge.path, packsDir);
+      var fileName = mod.safeFileName(displayName) + ".abr";
+      var destPath = bridge.path.join(packsDir, fileName);
+      if (bridge.fs.existsSync(destPath)) {
+        var okOverwrite = true;
+        if (typeof bridge.askConfirm === "function") {
+          try {
+            okOverwrite = await bridge.askConfirm("保存画笔到画笔库",
+              "画笔保存位置已有「" + fileName + "」，用当前分组覆盖更新？");
+          } catch (eAskOv) { okOverwrite = false; }
+        }
+        if (!okOverwrite) return;
+      }
+      writeAbrFile(destPath, built.bytes);
+      // 更新画笔保存位置的 manifest，方便直接共享该文件夹给其他人同步
+      try {
+        var hashFn = (typeof bridge.hashBuffer === "function")
+          ? function (b) { return bridge.hashBuffer(b); }
+          : null;
+        mod.scanShared(bridge.fs, bridge.path, root, hashFn);
+      } catch (eScanSave) { console.warn("[MuMu助手] 更新画笔保存位置清单失败:", eScanSave); }
+      // 如果共享位置正好就是同一个文件夹，顺手刷新插件里的共享缓存
+      if (state.sharedPath) {
+        try {
+          var sharedRootSame = normalizeSharedRoot(state.sharedPath);
+          if (sharedRootSame.toLowerCase() === root.toLowerCase()) await syncSharedBrushes(false);
+        } catch (eSameShare) {}
+      }
+      if (bridge.toast) {
+        bridge.toast("已保存到画笔保存位置：" + fileName + "（" + built.brushCount + " 支）", false, {
+          label: "打开文件夹",
+          onClick: function () {
+            if (bridge.openFolder) bridge.openFolder(root);
+            else if (bridge.revealFile) bridge.revealFile(destPath);
+          }
+        });
+      }
+    } catch (err) {
+      var msg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("保存到画笔库失败：" + msg, true);
+    } finally {
+      state.publishing = false;
+    }
+  }
+
+  // 上传本地分组到共享位置：packs/<电脑名>/<分组名>.abr，按电脑名隔离作者，重名电脑追加 2、3…
+  async function uploadBrushGroupToShared(groupLabel) {
+    if (!groupLabel || state.publishing) return;
+    if (!bridge || !bridge.evalScript || !bridge.fs || !bridge.path) {
+      if (bridge && bridge.toast) bridge.toast("上传共享画笔需要面板桥接与本地文件权限", true);
+      return;
+    }
+    if (!window.MumuBrushAbr || typeof window.MumuBrushAbr.buildGroupAbr !== "function") {
+      if (bridge.toast) bridge.toast("画笔导出组件未加载，请重载面板", true);
+      return;
+    }
+    var mod = sharedMod();
+    if (!mod) {
+      if (bridge.toast) bridge.toast("画笔本地文件组件未加载，请重载面板", true);
+      return;
+    }
+    try { if (brushSetShared) persistBrushSharedSetting(); } catch (ePersistBeforeUpload) {}
+    var raw = String(state.sharedPath || "").trim();
+    if (!raw) {
+      if (bridge.toast) bridge.toast("请先在画笔库设置里填写「共享位置」", true);
+      try {
+        openBrushSettings();
+        if (brushSetShared) { brushSetShared.focus(); if (brushSetShared.select) brushSetShared.select(); }
+      } catch (eOpenSharedSet) {}
+      return;
+    }
+    state.publishing = true;
+    try {
+      var root = normalizeSharedRoot(raw);
+      mod.ensureDir(bridge.fs, bridge.path, root);
+      if (!bridge.fs.existsSync(root)) throw new Error("共享位置不可用或无法访问：" + root);
+      var builtInfo = await buildGroupAbrData(groupLabel);
+      var built = builtInfo.built;
+      var displayName = builtInfo.displayName;
+      var hashFn = (typeof bridge.hashBuffer === "function")
+        ? function (b) { return bridge.hashBuffer(b); }
+        : null;
+      var authorFolder = getAuthorFolderForRoot(root, mod, hashFn);
+      var authorDir = bridge.path.join(root, "packs", authorFolder);
+      mod.ensureDir(bridge.fs, bridge.path, authorDir);
+      var fileName = mod.safeFileName(displayName) + ".abr";
+      var destPath = bridge.path.join(authorDir, fileName);
+      if (bridge.fs.existsSync(destPath)) {
+        var okUploadOverwrite = true;
+        if (typeof bridge.askConfirm === "function") {
+          try {
+            okUploadOverwrite = await bridge.askConfirm("上传到共享画笔",
+              "共享位置里已有「" + authorFolder + "/" + fileName + "」，用当前分组覆盖更新？");
+          } catch (eAskUploadOv) { okUploadOverwrite = false; }
+        }
+        if (!okUploadOverwrite) return;
+      }
+      writeAbrFile(destPath, built.bytes);
+      try { mod.scanShared(bridge.fs, bridge.path, root, hashFn); } catch (eScanUpload) {
+        console.warn("[MuMu助手] 更新共享画笔清单失败:", eScanUpload);
+      }
+      var synced = await syncSharedBrushes(false);
+      if (!synced) {
+        if (bridge.toast) bridge.toast("已上传到共享位置，但刷新共享列表失败，请点「同步共享画笔」重试", true);
+        return;
+      }
+      if (bridge.toast) {
+        bridge.toast("已上传到共享画笔：" + authorFolder + "/" + fileName + "（" + built.brushCount + " 支）", false, {
+          label: "打开共享位置",
+          onClick: function () {
+            if (bridge.openFolder) bridge.openFolder(root);
+            else if (bridge.revealFile) bridge.revealFile(destPath);
+          }
+        });
+      }
+    } catch (err) {
+      var msg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("上传共享画笔失败：" + msg, true);
+    } finally {
+      state.publishing = false;
+    }
+  }
+
+  async function fetchPsListRaw() {
+    if (!bridge || !bridge.evalScript) throw new Error("面板桥接未就绪，请重载面板");
+    if (bridge.ensureHost) { try { await bridge.ensureHost(); } catch (eH) {} }
+    var res = await bridge.evalScript("PSL_GetBrushPresets()", 15000);
+    var raw = bridge.payload ? bridge.payload(res) : res;
+    return parseBrushList(raw);
+  }
+  function topGroupsOf(list) {
+    var seen = {}, out = [];
+    for (var i = 0; i < list.length; i++) {
+      var g = String(list[i].group || "");
+      if (!g) continue;
+      var top = g.split(" / ")[0];
+      if (top && !seen[top]) { seen[top] = true; out.push(top); }
+    }
+    return out;
+  }
+  function wrapperExistsInList(list, wrapper) {
+    if (!wrapper) return false;
+    for (var i = 0; i < list.length; i++) {
+      var g = String(list[i].group || "");
+      if (g === wrapper || g.indexOf(wrapper + " / ") === 0) return true;
+    }
+    return false;
+  }
+
+  async function ensureSharedPackLoaded(item) {
+    if (!bridge || !bridge.evalScript) throw new Error("面板桥接未就绪，请重载面板");
+    var pack = findSharedPack(item.packId);
+    if (!pack) throw new Error("共享画笔包不在当前清单中，请先同步共享画笔");
+    var cacheDir = sharedCacheDir();
+    var localFile = resolvePackLocalPath(cacheDir, pack);
+    if (!localFile) throw new Error("共享画笔缓存缺失，请先同步共享画笔");
+
+    var current = await fetchPsListRaw();
+    var m = state.sharedMappings[item.packId];
+    if (m && m.wrapper && m.hash === pack.hash && wrapperExistsInList(current, m.wrapper)) {
+      return m;
+    }
+    if (m && m.wrapper && wrapperExistsInList(current, m.wrapper)) {
+      // 共享包已更新：先移除旧的受管分组，再导入新版，避免嵌套分组越积越多
+      await bridge.evalScript("PSL_DeleteBrushGroup('" + escJs(m.wrapper) + "')", 15000);
+      current = await fetchPsListRaw();
+    }
+    var beforeTops = topGroupsOf(current);
+    var beforeMap = {};
+    for (var bt = 0; bt < beforeTops.length; bt++) beforeMap[beforeTops[bt]] = true;
+
+    var impVal = bridge.payload
+      ? bridge.payload(await bridge.evalScript("PSL_ImportBrushAbr('" + escJs(localFile) + "')", 30000))
+      : await bridge.evalScript("PSL_ImportBrushAbr('" + escJs(localFile) + "')", 30000);
+    var added = parseInt(impVal, 10);
+    if (!(added > 0)) throw new Error("Photoshop 没有导入任何画笔");
+
+    var after = await fetchPsListRaw();
+    var afterTops = topGroupsOf(after);
+    var base = bridge.path.basename(localFile).replace(/\.abr$/i, "").toLowerCase();
+    var newTops = [];
+    for (var at = 0; at < afterTops.length; at++) {
+      if (!beforeMap[afterTops[at]]) newTops.push(afterTops[at]);
+    }
+    var wrapper = "";
+    for (var nt = 0; nt < newTops.length; nt++) {
+      var low = newTops[nt].toLowerCase();
+      if (low === base || low.indexOf(base) === 0) { wrapper = newTops[nt]; break; }
+    }
+    if (!wrapper) wrapper = newTops[0] || "";
+    if (!wrapper) throw new Error("导入成功但没有找到新的 Photoshop 画笔分组");
+
+    m = { hash: pack.hash || "", wrapper: wrapper, packName: pack.name || "", updatedAt: Date.now() };
+    state.sharedMappings[item.packId] = m;
+    saveSharedMappings();
+    await loadBrushes(false);
+    return m;
+  }
+
+  /* ---------------- 画笔库设置（保存位置 / 共享位置） ---------------- */
+  function openBrushSettings() {
+    if (brushSetSaveDir) brushSetSaveDir.value = state.saveDir || "";
+    if (brushSetShared) brushSetShared.value = state.sharedPath || "";
+    updateSharedStatus("");
+    updateSharedSummary();
+    if (brushSetMask) brushSetMask.hidden = false;
+  }
+  function closeBrushSettings() {
+    if (brushSetMask) brushSetMask.hidden = true;
+  }
+  if (brushSettingsBtn) brushSettingsBtn.addEventListener("click", openBrushSettings);
+  if (brushSetMask) brushSetMask.addEventListener("mousedown", function (e) {
+    if (e.target === brushSetMask) closeBrushSettings();
+  });
+
+  function persistBrushSaveDir() {
+    if (!brushSetSaveDir) return false;
+    var v = String(brushSetSaveDir.value || "").replace(/^\s+|\s+$/g, "");
+    if (v === String(state.saveDir || "")) return false;
+    if (!v) {
+      state.saveDir = "";
+      setSettingValue("brushSaveDir", "");
+      return true;
+    }
+    try {
+      var root = normalizeSaveRoot(v);
+      var mod = sharedMod();
+      if (mod && bridge && bridge.fs && bridge.path) {
+        mod.ensureDir(bridge.fs, bridge.path, root);
+        if (!bridge.fs.existsSync(root)) throw new Error("无法创建目录（可能没有写入权限）");
+      }
+      state.saveDir = root;
+      setSettingValue("brushSaveDir", root);
+      brushSetSaveDir.value = root;
+      return true;
+    } catch (eSaveDir) {
+      var msg = (eSaveDir && eSaveDir.message) ? eSaveDir.message : String(eSaveDir);
+      if (bridge && bridge.toast) bridge.toast("画笔保存位置无效：" + msg, true);
+      brushSetSaveDir.value = state.saveDir || "";
+      return false;
+    }
+  }
+  if (brushSetSaveDir) {
+    brushSetSaveDir.addEventListener("change", function () { persistBrushSaveDir(); });
+    brushSetSaveDir.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") persistBrushSaveDir();
+    });
+  }
+  if (brushSetSaveBrowse) {
+    brushSetSaveBrowse.addEventListener("click", async function () {
+      if (!bridge || !bridge.evalScript) {
+        if (bridge && bridge.toast) bridge.toast("面板桥接未就绪，请重载面板", true);
+        return;
+      }
+      try {
+        if (bridge.ensureHost) { try { await bridge.ensureHost(); } catch (eHostPick) {} }
+        var cur = String((brushSetSaveDir && brushSetSaveDir.value) || state.saveDir || "").trim();
+        var res = await bridge.evalScript("PSL_PickFolder('" + escJs(cur) + "')", 120000);
+        var picked = bridge.payload ? bridge.payload(res) : res;
+        if (!picked) return;
+        if (brushSetSaveDir) brushSetSaveDir.value = picked;
+        persistBrushSaveDir();
+      } catch (ePick) {
+        var pickMsg = (ePick && ePick.message) ? ePick.message : String(ePick);
+        if (pickMsg === "CANCEL") return;
+        if (bridge && bridge.toast) bridge.toast("选择画笔保存位置失败：" + pickMsg, true);
+      }
+    });
+  }
+  if (brushSetSaveOpen) {
+    brushSetSaveOpen.addEventListener("click", function () {
+      persistBrushSaveDir();
+      try {
+        var openRoot = normalizeSaveRoot(state.saveDir);
+        var modOpen = sharedMod();
+        if (modOpen && bridge && bridge.fs && bridge.path) modOpen.ensureDir(bridge.fs, bridge.path, openRoot);
+        if (!bridge || !bridge.fs || !bridge.fs.existsSync(openRoot)) throw new Error("画笔保存位置不存在或无法访问");
+        if (bridge.openFolder) bridge.openFolder(openRoot);
+        else if (bridge.revealFile) bridge.revealFile(openRoot);
+      } catch (eOpenSave) {
+        if (bridge && bridge.toast) bridge.toast("打开画笔保存位置失败：" + ((eOpenSave && eOpenSave.message) || eOpenSave), true);
+      }
+    });
+  }
+
+  var _brushSharedSaveTimer = null;
+  function persistBrushSharedSetting() {
+    if (!brushSetShared) return false;
+    var v = String(brushSetShared.value || "").replace(/^\s+|\s+$/g, "");
+    if (v === String(state.sharedPath || "")) return false;
+    state.sharedPath = v;
+    setSettingValue("brushSharedPath", v);
+    updateSharedSummary();
+    return true;
+  }
+  if (brushSetShared) {
+    brushSetShared.addEventListener("input", function () {
+      clearTimeout(_brushSharedSaveTimer);
+      _brushSharedSaveTimer = setTimeout(function () { try { persistBrushSharedSetting(); } catch (e) {} }, 300);
+    });
+    brushSetShared.addEventListener("change", function () {
+      clearTimeout(_brushSharedSaveTimer);
+      if (persistBrushSharedSetting()) updateSharedStatus("");
+    });
+    brushSetShared.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        clearTimeout(_brushSharedSaveTimer);
+        if (persistBrushSharedSetting()) updateSharedStatus("");
+      }
+    });
+  }
+  if (brushSharedSyncBtn) {
+    brushSharedSyncBtn.addEventListener("click", async function () {
+      clearTimeout(_brushSharedSaveTimer);
+      persistBrushSharedSetting();
+      await syncSharedBrushes(true);
+    });
+  }
+  if (brushSharedOpenBtn) {
+    brushSharedOpenBtn.addEventListener("click", function () {
+      clearTimeout(_brushSharedSaveTimer);
+      persistBrushSharedSetting();
+      try {
+        var root = normalizeSharedRoot(state.sharedPath);
+        if (!bridge || !bridge.fs || !bridge.fs.existsSync(root)) throw new Error("共享位置不存在或无法访问");
+        if (bridge.openFolder) bridge.openFolder(root);
+        else if (bridge.revealFile) bridge.revealFile(root);
+      } catch (eOpenShared) {
+        if (bridge && bridge.toast) bridge.toast("打开共享位置失败：" + ((eOpenShared && eOpenShared.message) || eOpenShared), true);
+      }
+    });
   }
 
   function createCanvas(w, h) {
@@ -837,9 +2045,13 @@
     var v = state.views;
     var card = document.createElement("div");
     card.className = "brush-card";
+    card.setAttribute("draggable", "true");
+    card.__brushItem = item;
     card.setAttribute("data-i", String(item.i));
     card.setAttribute("data-path", item.path);
     card.setAttribute("data-name", item.name);
+    card.setAttribute("data-key", item.key || item.path || "");
+    card.setAttribute("data-source", item.source || "local");
     card.title = item.name + (item.group ? "（" + item.group + "）" : "");
 
     var hasThumb = false;
@@ -866,19 +2078,133 @@
       if (!hasThumb) card.classList.add("name-only");
     }
 
-    if (state.activePath && item.path === state.activePath) card.classList.add("active");
+    if (state.activeKey && (item.key || item.path) === state.activeKey) card.classList.add("active");
+    else if (!state.activeKey && state.activePath && item.path === state.activePath) card.classList.add("active");
     return card;
   }
 
   function updateActiveCard() {
     var cards = grid.querySelectorAll(".brush-card");
     for (var i = 0; i < cards.length; i++) {
-      cards[i].classList.toggle("active", cards[i].getAttribute("data-path") === state.activePath);
+      var isActive = state.activeKey
+        ? cards[i].getAttribute("data-key") === state.activeKey
+        : cards[i].getAttribute("data-path") === state.activePath;
+      cards[i].classList.toggle("active", isActive);
     }
   }
 
+  /* ---------------- 拖动排序（同一分组内，顺序记住） ---------------- */
+  var dragItem = null;
+  var dragCard = null;
+  var dragGroup = "";
+  var dropCard = null;
+  var lastDragEndAt = 0;
+
+  function clearDropMark() {
+    if (dropCard) {
+      dropCard.classList.remove("drop-before", "drop-after", "drop-invalid");
+      dropCard = null;
+    }
+  }
+
+  function dropPlacement(card, e) {
+    var r = card.getBoundingClientRect();
+    var dx = (e.clientX || 0) - (r.left + r.width / 2);
+    return dx >= 0; // 右半边 → 放到后面（提示条在卡片右侧），左半边 → 放到前面（提示条在卡片左侧）
+  }
+
+  function reorderBrushItem(fromItem, targetItem, after) {
+    if (!fromItem || !targetItem || fromItem === targetItem) return false;
+    var grp = groupOf(fromItem);
+    if (groupOf(targetItem) !== grp) return false;
+    var oldOrder = state.all.slice();
+    var fromIdx = oldOrder.indexOf(fromItem);
+    var tIdx = oldOrder.indexOf(targetItem);
+    if (fromIdx < 0 || tIdx < 0) return false;
+    var next = oldOrder.slice();
+    next.splice(fromIdx, 1);
+    var newTIdx = next.indexOf(targetItem);
+    if (newTIdx < 0) return false;
+    next.splice(after ? newTIdx + 1 : newTIdx, 0, fromItem);
+    var changed = false;
+    for (var i = 0; i < next.length; i++) {
+      if (next[i] !== oldOrder[i]) { changed = true; break; }
+    }
+    if (!changed) return false;
+    state.all = next;
+    saveGroupOrder(grp);
+    return true;
+  }
+
+  grid.addEventListener("dragstart", function (e) {
+    var card = e.target && e.target.closest ? e.target.closest(".brush-card") : null;
+    if (!card || !card.__brushItem) return;
+    hideBrushCtx();
+    clearDropMark();
+    dragCard = card;
+    dragItem = card.__brushItem;
+    dragGroup = groupOf(dragItem);
+    card.classList.add("dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", dragItem.path || dragItem.name || ""); } catch (err) {}
+      try { e.dataTransfer.setDragImage(card, 16, 16); } catch (err2) {}
+    }
+  });
+
+  grid.addEventListener("dragover", function (e) {
+    if (!dragItem) return;
+    var card = e.target && e.target.closest ? e.target.closest(".brush-card") : null;
+    if (!card || !card.__brushItem || card === dragCard) { clearDropMark(); return; }
+    e.preventDefault();
+    if (e.dataTransfer) { try { e.dataTransfer.dropEffect = "move"; } catch (err) {} }
+    var after = dropPlacement(card, e);
+    var valid = groupOf(card.__brushItem) === dragGroup;
+    if (dropCard && dropCard !== card) clearDropMark();
+    dropCard = card;
+    card.classList.remove("drop-before", "drop-after", "drop-invalid");
+    card.classList.add(valid ? (after ? "drop-after" : "drop-before") : "drop-invalid");
+  });
+
+  grid.addEventListener("drop", function (e) {
+    if (!dragItem) return;
+    var card = e.target && e.target.closest ? e.target.closest(".brush-card") : null;
+    var invalidGroup = false;
+    if (card && card.__brushItem && card !== dragCard) {
+      e.preventDefault();
+      var targetItem = card.__brushItem;
+      if (groupOf(targetItem) !== dragGroup) {
+        invalidGroup = true;
+      } else {
+        var after = dropPlacement(card, e);
+        if (reorderBrushItem(dragItem, targetItem, after)) {
+          var st = grid.scrollTop;
+          renderGrid();
+          grid.scrollTop = st;
+        }
+      }
+    }
+    clearDropMark();
+    if (invalidGroup && bridge && bridge.toast) bridge.toast("只能在同一分组内拖动排序", true);
+    if (dragCard) dragCard.classList.remove("dragging");
+    dragCard = null;
+    dragItem = null;
+    dragGroup = "";
+    lastDragEndAt = Date.now();
+  });
+
+  grid.addEventListener("dragend", function () {
+    clearDropMark();
+    if (dragCard) dragCard.classList.remove("dragging");
+    dragCard = null;
+    dragItem = null;
+    dragGroup = "";
+    lastDragEndAt = Date.now();
+  });
+
   /* ---------------- 点击切换画笔 ---------------- */
   grid.addEventListener("click", function (e) {
+    if (lastDragEndAt && (Date.now() - lastDragEndAt) < 150) return;
     var card = e.target && e.target.closest ? e.target.closest(".brush-card") : null;
     if (!card) return;
     selectBrush(card);
@@ -886,6 +2212,67 @@
 
   async function selectBrush(card) {
     if (state.selecting) return;
+    var item = card.__brushItem;
+    if (item && item.source === "shared") {
+      if (!bridge || !bridge.evalScript) {
+        if (bridge && bridge.toast) bridge.toast("面板桥接未就绪，请重载面板", true);
+        return;
+      }
+      state.selecting = true;
+      card.classList.add("busy");
+      try {
+        if (bridge.ensureHost) { try { await bridge.ensureHost(); } catch (eHostS) {} }
+        var mapping = await ensureSharedPackLoaded(item);
+        var targetGroup = mapping.wrapper + (item.innerGroup ? " / " + item.innerGroup : "");
+        var candidates = [];
+        for (var ci = 0; ci < state.localAll.length; ci++) {
+          var li = state.localAll[ci];
+          if (li.group === targetGroup && li.name === item.name) candidates.push(li);
+        }
+        if (!candidates.length) {
+          for (var cj = 0; cj < state.localAll.length; cj++) {
+            var lj = state.localAll[cj];
+            if (lj.name === item.name && (lj.group === mapping.wrapper || String(lj.group || "").indexOf(mapping.wrapper + " / ") === 0)) {
+              candidates.push(lj);
+            }
+          }
+        }
+        var target = candidates[item.occ] || candidates[0];
+        if (!target || !(target.i > 0)) {
+          // 面板列表可能落后于 Photoshop 里的实际画笔树，刷新一次再找
+          await loadBrushes(false);
+          candidates = [];
+          for (var rk = 0; rk < state.localAll.length; rk++) {
+            var rl = state.localAll[rk];
+            if (rl.group === targetGroup && rl.name === item.name) candidates.push(rl);
+          }
+          if (!candidates.length) {
+            for (var rm2 = 0; rm2 < state.localAll.length; rm2++) {
+              var rr = state.localAll[rm2];
+              if (rr.name === item.name && (rr.group === mapping.wrapper || String(rr.group || "").indexOf(mapping.wrapper + " / ") === 0)) {
+                candidates.push(rr);
+              }
+            }
+          }
+          target = candidates[item.occ] || candidates[0];
+        }
+        if (!target || !(target.i > 0)) throw new Error("导入后未找到对应画笔（请刷新画笔列表后重试）");
+        var escShared = bridge.esc ? bridge.esc : escJs;
+        await bridge.evalScript("PSL_SelectBrush(" + target.i + ", '" + escShared(target.path) + "')", 12000);
+        state.activeKey = item.key;
+        state.activePath = target.path;
+        state.activeName = item.name;
+        updateActiveCard();
+        if (bridge.toast) bridge.toast("已在 PS 中切换到共享画笔：" + item.name);
+      } catch (errS) {
+        var msgS = (errS && errS.message) ? errS.message : String(errS);
+        if (bridge && bridge.toast) bridge.toast("切换共享画笔失败：" + msgS, true);
+      } finally {
+        state.selecting = false;
+        card.classList.remove("busy");
+      }
+      return;
+    }
     var idx = parseInt(card.getAttribute("data-i"), 10);
     var path = card.getAttribute("data-path") || "";
     var nameEl = card.querySelector(".brush-name");
@@ -909,6 +2296,7 @@
       await bridge.evalScript(jsx, 12000);
 
       state.activePath = path;
+      state.activeKey = item && item.key ? item.key : path;
       state.activeName = name;
       updateActiveCard();
       if (bridge.toast) bridge.toast("已在 PS 中切换到画笔：" + name);
@@ -921,6 +2309,348 @@
     }
   }
 
+  /* ---------------- 分组重命名（PS 原生） / 导出 .abr ---------------- */
+  function escJs(s) {
+    if (bridge && bridge.esc) return bridge.esc(s);
+    return String(s == null ? "" : s)
+      .replace(/\\/g, "\\\\").replace(/'/g, "\\'")
+      .replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+  }
+
+  async function renameBrushGroup(groupLabel) {
+    if (!groupLabel || state.renaming) return;
+    if (!bridge || !bridge.evalScript) {
+      if (bridge && bridge.toast) bridge.toast("面板桥接未就绪，请重载面板", true);
+      return;
+    }
+    if (typeof bridge.askText !== "function") {
+      if (bridge.toast) bridge.toast("重命名需要重载面板后使用", true);
+      return;
+    }
+    var parts = String(groupLabel).split(" / ");
+    var oldName = parts[parts.length - 1] || groupLabel;
+    var input;
+    try {
+      input = await bridge.askText("重命名画笔分组", oldName);
+    } catch (eAsk) {
+      input = null;
+    }
+    if (input == null) return;
+    var newName = String(input).replace(/^\s+|\s+$/g, "");
+    if (!newName) {
+      if (bridge.toast) bridge.toast("分组名称不能为空", true);
+      return;
+    }
+    if (newName === oldName) return;
+    state.renaming = true;
+    try {
+      if (bridge.ensureHost) {
+        try { await bridge.ensureHost(); } catch (eHost) {}
+      }
+      await bridge.evalScript("PSL_RenameBrushGroup('" + escJs(groupLabel) + "','" + escJs(newName) + "')", 15000);
+      var nextParts = parts.slice(0);
+      nextParts[nextParts.length - 1] = newName;
+      var newLabel = nextParts.join(" / ");
+      var wasActive = state.group === groupLabel;
+      if (wasActive) {
+        state.group = newLabel;
+        lsSet(LS_GROUP, newLabel);
+      }
+      renameGroupOrder(groupLabel, newLabel);
+      await loadBrushes(false);
+      if (bridge.toast) bridge.toast("已重命名画笔分组：" + newName);
+    } catch (err) {
+      var msg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("重命名分组失败：" + msg, true);
+    } finally {
+      state.renaming = false;
+    }
+  }
+
+  function safeFileName(name) {
+    var s = String(name == null ? "" : name).replace(/[\\/:*?"<>|\r\n\t]/g, "_").replace(/^\s+|\s+$/g, "");
+    if (!s) s = "画笔分组";
+    if (s.length > 80) s = s.slice(0, 80);
+    return s;
+  }
+
+  function pickExportPath(defaultName) {
+    return new Promise(function (resolve) {
+      // CEP 原生保存对话框（同步返回 { err, data }）
+      try {
+        if (window.cep && window.cep.fs && typeof window.cep.fs.showSaveDialogEx === "function") {
+          var res = window.cep.fs.showSaveDialogEx("导出画笔分组", "", ["*.abr"], defaultName, "ABR", "导出", "文件名");
+          if (!res || res.err) { resolve(""); return; }
+          resolve(String(res.data || res.path || ""));
+          return;
+        }
+      } catch (eCep) {}
+      // 兜底：用 Photoshop 宿主脚本的 File.saveDialog
+      if (bridge && bridge.evalScript) {
+        bridge.evalScript("PSL_PickBrushExportPath('" + escJs(defaultName) + "')", 1800000).then(function (r) {
+          if (!r || r === "CANCEL") { resolve(""); return; }
+          var p = bridge.payload ? bridge.payload(r) : r;
+          resolve(p === "CANCEL" ? "" : String(p || ""));
+        }, function () { resolve(""); });
+        return;
+      }
+      resolve("");
+    });
+  }
+
+  // 导出写盘：先写同目录临时文件并 fsync，再原子改名到目标路径，写完校验大小，确保文件立即可见
+  function writeAbrFile(destPath, bytes) {
+    var fsMod = bridge.fs;
+    var size = bytes && (bytes.byteLength || bytes.length) || 0;
+    if (!(size > 0)) throw new Error("导出数据为空");
+    var buf = bytes;
+    try {
+      if (typeof Buffer !== "undefined" && typeof Buffer.from === "function" && bytes && bytes.buffer) {
+        buf = Buffer.from(bytes.buffer, bytes.byteOffset || 0, bytes.byteLength || bytes.length);
+      }
+    } catch (eBuf) { buf = bytes; }
+    var tmp = destPath + ".mumu-" + Date.now() + ".tmp";
+    var fd = null;
+    try {
+      fd = fsMod.openSync(tmp, "w");
+      var written = 0;
+      while (written < buf.length) {
+        var n = fsMod.writeSync(fd, buf, written, buf.length - written, written);
+        if (!(n > 0)) throw new Error("写入文件失败（写入字节数为 0）");
+        written += n;
+      }
+      try { if (typeof fsMod.fsyncSync === "function") fsMod.fsyncSync(fd); } catch (eSync) {}
+      fsMod.closeSync(fd);
+      fd = null;
+      try { if (fsMod.existsSync(destPath)) fsMod.unlinkSync(destPath); } catch (eUnlink) {}
+      try {
+        fsMod.renameSync(tmp, destPath);
+      } catch (eRename) {
+        fsMod.copyFileSync(tmp, destPath);
+        try { fsMod.unlinkSync(tmp); } catch (eTmp1) {}
+      }
+    } finally {
+      if (fd !== null) { try { fsMod.closeSync(fd); } catch (eClose) {} }
+      try { if (fsMod.existsSync(tmp)) fsMod.unlinkSync(tmp); } catch (eTmp2) {}
+    }
+    var st = fsMod.statSync(destPath);
+    if (!st || st.size !== size) throw new Error("导出文件校验失败（大小不一致）");
+  }
+
+  async function exportBrushGroup(groupLabel) {
+    if (!groupLabel || state.exporting) return;
+    if (!bridge || !bridge.evalScript || !bridge.fs) {
+      if (bridge && bridge.toast) bridge.toast("导出需要面板桥接与本地文件权限", true);
+      return;
+    }
+    if (!window.MumuBrushAbr || typeof window.MumuBrushAbr.buildGroupAbr !== "function") {
+      if (bridge.toast) bridge.toast("画笔导出组件未加载，请重载面板", true);
+      return;
+    }
+    state.exporting = true;
+    try {
+      if (bridge.ensureHost) {
+        try { await bridge.ensureHost(); } catch (eHost) {}
+      }
+      var pathRes = await bridge.evalScript("PSL_GetBrushDataPath()", 8000);
+      var dataPath = bridge.payload ? bridge.payload(pathRes) : pathRes;
+      if (!dataPath) throw new Error("没有找到 Photoshop 画笔数据文件");
+      var buf = bridge.fs.readFileSync(dataPath);
+      if (!buf || !buf.byteLength) throw new Error("画笔数据文件为空");
+      var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+
+      var gStats = localGroupStats(groupLabel);
+      var ordinal = gStats.ordinal, groupCount = gStats.count;
+      var parts = String(groupLabel).split(" / ");
+      var displayName = parts[parts.length - 1] || groupLabel;
+      var built;
+      try {
+        built = window.MumuBrushAbr.buildGroupAbr(bytes, groupLabel, {
+          groupOrdinal: ordinal,
+          brushCount: groupCount,
+          displayName: displayName
+        });
+      } catch (eBuild) {
+        throw new Error((eBuild && eBuild.message) ? eBuild.message : String(eBuild));
+      }
+
+      var savePath = await pickExportPath(safeFileName(displayName) + ".abr");
+      if (!savePath) return;
+      if (!/\.abr$/i.test(savePath)) savePath += ".abr";
+      writeAbrFile(savePath, built.bytes);
+      if (bridge.toast) {
+        var baseName = savePath.split(/[\\\/]/).pop();
+        bridge.toast("已导出「" + baseName + "」：" + built.brushCount + " 支画笔", false, {
+          label: "打开文件夹",
+          onClick: function () { if (bridge.revealFile) bridge.revealFile(savePath); }
+        });
+      }
+    } catch (err) {
+      var msg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("导出分组失败：" + msg, true);
+    } finally {
+      state.exporting = false;
+    }
+  }
+
+  /* ---------------- 分组删除（PS 原生 delete，连同分组内画笔） ---------------- */
+  async function deleteBrushGroup(groupLabel) {
+    if (!groupLabel || state.deleting) return;
+    if (!bridge || !bridge.evalScript) {
+      if (bridge && bridge.toast) bridge.toast("面板桥接未就绪，请重载面板", true);
+      return;
+    }
+    var count = 0;
+    for (var i = 0; i < state.all.length; i++) {
+      if (groupOf(state.all[i]) === groupLabel) count++;
+    }
+    var msg = "将删除分组「" + groupLabel + "」" +
+      (count > 0 ? ("及其中的 " + count + " 支画笔") : "") +
+      "，此操作直接作用于 Photoshop，删除后不可撤销。";
+    var ok = true;
+    if (typeof bridge.askConfirm === "function") {
+      try { ok = await bridge.askConfirm("删除画笔分组", msg); } catch (eAsk) { ok = false; }
+    }
+    if (!ok) return;
+    state.deleting = true;
+    try {
+      if (bridge.ensureHost) {
+        try { await bridge.ensureHost(); } catch (eHost) {}
+      }
+      await bridge.evalScript("PSL_DeleteBrushGroup('" + escJs(groupLabel) + "')", 15000);
+      removeGroupOrder(groupLabel);
+      await loadBrushes(false);
+      if (bridge && bridge.toast) bridge.toast("已删除画笔分组：" + groupLabel);
+    } catch (err) {
+      var errMsg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("删除分组失败：" + errMsg, true);
+    } finally {
+      state.deleting = false;
+    }
+  }
+
+  /* ---------------- 导入 .abr 画笔（导入到 Photoshop 当前画笔预设） ---------------- */
+  function buildImportedThumbSet(bytes, filePath) {
+    if (!window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") return null;
+    var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
+    if (!abr || !abr.brushes || !abr.brushes.length) return null;
+    var sampleMap = {};
+    if (abr.samples) {
+      for (var si = 0; si < abr.samples.length; si++) {
+        var sm = abr.samples[si];
+        if (sm && sm.id) sampleMap[sm.id] = sm;
+      }
+    }
+    var base = "";
+    try {
+      if (bridge && bridge.path && typeof bridge.path.basename === "function") base = bridge.path.basename(filePath);
+    } catch (eBase) {}
+    if (!base) base = String(filePath || "").split(/[\\\/]/).pop();
+    base = String(base || "").replace(/\.abr$/i, "").toLowerCase();
+
+    var byKey = {}, nameBuckets = {};
+    for (var i = 0; i < abr.brushes.length; i++) {
+      var b = abr.brushes[i];
+      if (!b || !b.name) continue;
+      var g = b.group ? b.group.join(" / ") : "";
+      var entry = {
+        tip: renderBrushThumb(b, sampleMap),
+        stroke: renderBrushStrokeThumb(b, sampleMap)
+      };
+      byKey[g + "\u0001" + b.name] = entry;
+      if (!nameBuckets[b.name]) nameBuckets[b.name] = [];
+      nameBuckets[b.name].push(entry);
+    }
+    var byName = {};
+    for (var nm in nameBuckets) {
+      if (Object.prototype.hasOwnProperty.call(nameBuckets, nm) && nameBuckets[nm].length === 1) {
+        byName[nm] = nameBuckets[nm][0];
+      }
+    }
+    return { base: base, wrapper: "", byKey: byKey, byName: byName };
+  }
+
+  async function importBrushAbr() {
+    if (state.importing) return;
+    if (!bridge || !bridge.evalScript) {
+      if (bridge && bridge.toast) bridge.toast("面板桥接未就绪，请重载面板", true);
+      return;
+    }
+    state.importing = true;
+    if (importBtn) importBtn.disabled = true;
+    try {
+      if (bridge.ensureHost) {
+        try { await bridge.ensureHost(); } catch (eHost) {}
+      }
+      var pickedRes = await bridge.evalScript("PSL_PickBrushImportPath()", 1800000);
+      var picked = bridge.payload ? bridge.payload(pickedRes) : pickedRes;
+      if (!picked || picked === "CANCEL") return;
+      var path = String(picked);
+      if (!/\.abr$/i.test(path)) throw new Error("请选择 .abr 画笔文件");
+
+      // 导入前先解析一份 .abr 用于当前会话的缩略图（PS 尚未把新画笔写回 Brushes.psp）
+      var thumbSet = null;
+      try {
+        if (bridge.fs && typeof bridge.fs.readFileSync === "function") {
+          var buf = bridge.fs.readFileSync(path);
+          if (buf && buf.byteLength) {
+            var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+            thumbSet = buildImportedThumbSet(bytes, path);
+          }
+        }
+      } catch (eThumb) {
+        console.warn("[MuMu助手] 解析导入画笔缩略图失败:", eThumb);
+      }
+
+      var oldGroupNames = {};
+      for (var gi = 0; gi < state.groups.length; gi++) oldGroupNames[state.groups[gi].name] = true;
+
+      var impRes = await bridge.evalScript("PSL_ImportBrushAbr('" + escJs(path) + "')", 30000);
+      var impVal = bridge.payload ? bridge.payload(impRes) : impRes;
+      var added = parseInt(impVal, 10);
+      if (!(added > 0)) added = 0;
+
+      if (thumbSet) {
+        state.importedThumbSets.push(thumbSet);
+        if (state.importedThumbSets.length > 8) state.importedThumbSets.shift();
+      }
+
+      state.loaded = false;
+      if (searchInput) searchInput.value = "";
+      await loadBrushes(false);
+
+      // 尽量自动定位到刚导入的分组，方便立刻看到新画笔
+      var baseName = path.split(/[\\\/]/).pop().replace(/\.abr$/i, "").toLowerCase();
+      var newGroup = "";
+      for (var g = 0; g < state.groups.length; g++) {
+        var gn = state.groups[g].name;
+        if (oldGroupNames[gn]) continue;
+        if (!newGroup) newGroup = gn;
+        if (gn.toLowerCase().indexOf(baseName) >= 0) { newGroup = gn; break; }
+      }
+      if (newGroup) setGroup(newGroup);
+      else setGroup("");
+
+      if (thumbSet) {
+        if (newGroup) {
+          var wrapperSeg = String(newGroup).split(" / ")[0] || "";
+          if (wrapperSeg && wrapperSeg.toLowerCase() !== thumbSet.base) {
+            thumbSet.wrapper = wrapperSeg.toLowerCase();
+          }
+        }
+        saveImportedThumbCache();
+      }
+
+      if (bridge && bridge.toast) bridge.toast("已导入画笔：" + (added > 0 ? added + " 支" : "完成"));
+    } catch (err) {
+      var msg = (err && err.message) ? err.message : String(err);
+      if (bridge && bridge.toast) bridge.toast("导入画笔失败：" + msg, true);
+    } finally {
+      state.importing = false;
+      if (importBtn) importBtn.disabled = false;
+    }
+  }
+
   /* ---------------- 事件绑定 & 初始化 ---------------- */
   if (searchInput) {
     searchInput.addEventListener("input", function () { renderGrid(); });
@@ -928,7 +2658,18 @@
   if (refreshBtn) {
     refreshBtn.addEventListener("click", function () { loadBrushes(true); });
   }
+  if (importBtn) {
+    importBtn.addEventListener("click", function () { importBrushAbr(); });
+  }
 
-  loadPrefs();
+  if (brushSetMask) brushSetMask.hidden = true;
+  loadImportedThumbCache();
+  loadSharedCache();
+  // 面板启动时把已记住的路径同步到输入框，避免没打开过设置弹窗时被空值覆盖
+  if (brushSetSaveDir) brushSetSaveDir.value = state.saveDir || "";
+  if (brushSetShared) brushSetShared.value = state.sharedPath || "";
+
+  var initialMode = loadPrefs();
   renderGroupUI();
+  switchMode(initialMode);
 })();

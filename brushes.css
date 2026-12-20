@@ -37,6 +37,45 @@
   background: var(--accent);
   border-radius: 2px 2px 0 0;
 }
+.mode-tabs-spacer { flex: 1 1 auto; }
+.global-settings-btn {
+  align-self: center;
+  flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: auto; height: 22px;
+  margin: 0 2px 0 6px;
+  padding: 0 9px 0 7px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 10.5px; font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.global-settings-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border-2); }
+.global-settings-btn svg { flex: 0 0 auto; margin-right: 4px; }
+
+/* 板块设置按钮：放在各板块内容标题行右侧，与顶部栏的「全局设置」在位置、图标和文字上区分开 */
+.module-settings-btn {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px;
+  padding: 0 7px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 10px; font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.module-settings-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border-2); }
+.module-settings-btn svg { flex: 0 0 auto; width: 11px; height: 11px; margin-right: 4px; }
+.no-flex-gap .content-head > .module-settings-btn { margin-left: auto; }
 
 /* 画笔模式：只隐藏素材库内容，分类栏位置改由同宽度的画笔分组栏接管，切换时布局不跳 */
 body.mode-brush #app > .toolbar,
@@ -45,6 +84,7 @@ body.mode-brush #app > .footer { display: none !important; }
 
 .brush-side { display: none !important; }
 .brush-side .dd-item { cursor: pointer; }
+.brush-ctx-menu { min-width: 178px; }
 @media (min-width: 520px) {
   body.mode-brush #catSidebar { display: none !important; }
   body.mode-brush .brush-side { display: flex !important; }
@@ -100,6 +140,25 @@ body.mode-brush #app > .footer { display: none !important; }
   box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-soft);
 }
 .brush-card.busy { opacity: .55; pointer-events: none; }
+
+/* 拖动排序：卡片拖起半透明，目标卡片左右显示强调色插入线 */
+.brush-card[draggable="true"] { cursor: grab; -webkit-user-select: none; user-select: none; }
+.brush-card.dragging { opacity: .35; cursor: grabbing; }
+.brush-card.dragging:active { transform: none; }
+.brush-card.drop-before::before,
+.brush-card.drop-after::after {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0;
+  width: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+  z-index: 5;
+  pointer-events: none;
+}
+.brush-card.drop-before::before { left: 0; }
+.brush-card.drop-after::after { right: 0; }
+.brush-card.drop-invalid { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
 
 /* 缩略图区域：宽度跟随卡片/滑块，高度按宽度比例自动伸缩（兼容 Chromium 61，不用 aspect-ratio） */
 .brush-thumb {
@@ -189,14 +248,33 @@ body.mode-brush #app > .footer { display: none !important; }
 
 .brush-footer {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
   padding: 7px 10px;
   border-top: 1px solid var(--border);
   background: var(--bg);
 }
+.brush-import-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.brush-import-btn svg { flex: 0 0 auto; margin-right: 4px; }
+.brush-import-btn:disabled { opacity: .5; cursor: default; }
 .brush-size-row {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
+  margin-left: 10px;
 }
+.no-flex-gap .brush-size-row { margin-left: 10px; }
 .brush-size-label {
   flex: 0 0 auto;
   margin-right: 8px;

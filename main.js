@@ -49,9 +49,11 @@
   try {
     const _fs = require("fs");
     const _path = require("path");
+    let _cp = null;
+    try { _cp = require("child_process"); } catch (eCp) { _cp = null; }
     // 冒烟测试：确保不是空的 require 壳（部分环境 require 存在但不可用）
     if (_fs && typeof _fs.readdirSync === "function" && _path && typeof _path.join === "function") {
-      NODEIO = { fs: _fs, path: _path };
+      NODEIO = { fs: _fs, path: _path, cp: _cp };
     }
   } catch (e) {
     NODEIO = null;
@@ -69,7 +71,7 @@
 
   /* ---------- 状态 ---------- */
   let state = { categories: [], items: [], trash: [] };
-  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", globalSearch: false, trashDays: 0 };
+  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", brushSaveDir: "", brushSharedPath: "", globalSearch: false, trashDays: 0 };
   // 磁盘扫描索引：{ "C:/.../foo.psd": "1735000000000:12345", ... }  用于增量扫描
   // 只存指纹（mtime+size），不存其它元数据，体积很小（~50 字节/素材）
   let scanIndex = {};
@@ -560,7 +562,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.30";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.47";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -2336,6 +2338,7 @@
       badge +
       '<div class="thumb-wrap"><span class="thumb-loading">正在加载...</span><img class="card-thumb" alt="' + escapeHtml(it.name) + '" draggable="false" /></div>' +
       missingOverlay +
+      '<span class="card-drop-bar"></span>' +
       '<div class="card-meta">' +
         '<div class="card-name" title="' + escapeHtml(it.name) + '">' + escapeHtml(it.name) + '</div>' +
         (isTrash ? '<div class="card-cat" title="' + escapeHtml(sub) + '">' + escapeHtml(sub) + '</div>' : "") +
@@ -2430,6 +2433,7 @@
 
     card.addEventListener("dragstart", (e) => {
       dragItemId = it.id; dragHandled = false; suppressClick = true;
+      clearDropIndicator();
       card.classList.add("dragging");
       e.dataTransfer.setData("text/plain", it.id);
       e.dataTransfer.effectAllowed = "move";
@@ -2437,12 +2441,8 @@
     });
     card.addEventListener("dragend", (e) => {
       card.classList.remove("dragging");
-      // 清理拖拽排序的插入指示
-      if (_dropHover) {
-        const hd = grid.querySelector(".drop-before, .drop-after");
-        if (hd) hd.classList.remove("drop-before", "drop-after");
-        _dropHover = null;
-      }
+      // 清理拖拽排序的插入指示（无论是否成功落点都要清理干净）
+      clearDropIndicator();
       if (!dragHandled) {
         const r = app.getBoundingClientRect();
         const outside = e.clientX < r.left || e.clientX > r.right ||
@@ -2606,19 +2606,28 @@
     return changed;
   }
 
-  // 网格级拖拽排序：卡片拖到另一张卡片上（上下半区）→ 换位置；
+  // 网格级拖拽排序：卡片拖到另一张卡片上（左右半区）→ 换位置；
   // 拖出面板仍是插入画布（dragend 原逻辑）；搜索/回收站视图不允许手动排序
   let _dropHover = null;   // 当前高亮的插入目标卡片 id
   let catDragId = null;    // 侧栏分类拖拽中的分类 id（卡片拖拽仍走 dragItemId）
   let catDragHover = null; // 分类拖拽时当前高亮的插入目标行
+
+  function clearDropIndicator() {
+    const marked = grid.querySelectorAll(".card.drop-before, .card.drop-after");
+    for (let i = 0; i < marked.length; i++) {
+      marked[i].classList.remove("drop-before", "drop-after");
+    }
+    _dropHover = null;
+  }
+
   grid.addEventListener("dragover", (e) => {
     if (!dragItemId || searchTerm.trim()) return;
     const c = e.target && e.target.closest ? e.target.closest(".card") : null;
-    if (!c || c.dataset.id === dragItemId) return;
+    if (!c || c.dataset.id === dragItemId) { clearDropIndicator(); return; }
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     const r = c.getBoundingClientRect();
-    const before = e.clientY < r.top + r.height / 2;
+    const before = e.clientX < r.left + r.width / 2;
     if (_dropHover !== c.dataset.id) {
       if (_dropHover) {
         const old = grid.querySelector('.card[data-id="' + _dropHover + '"]');
@@ -2630,18 +2639,19 @@
     c.classList.add(before ? "drop-before" : "drop-after");
   });
   grid.addEventListener("dragleave", (e) => {
-    const c = e.target && e.target.closest ? e.target.closest(".card") : null;
-    if (c) c.classList.remove("drop-before", "drop-after");
+    const to = e.relatedTarget;
+    if (to && grid.contains(to)) return;   // 仍在网格内，交给下一次 dragover 更新目标
+    clearDropIndicator();
   });
   grid.addEventListener("drop", (e) => {
     if (!dragItemId) return;
     const c = e.target && e.target.closest ? e.target.closest(".card") : null;
-    _dropHover = null;
+    clearDropIndicator();                  // 先清掉插入提示，再执行排序
     if (!c || c.dataset.id === dragItemId) return;   // 没落到其它卡上 → 走原逻辑（拖出面板=插入）
     e.preventDefault(); e.stopPropagation();
     dragHandled = true;                              // 阻止 dragend 触发"拖出=插入画布"
     const r = c.getBoundingClientRect();
-    reorderItem(dragItemId, c.dataset.id, e.clientY < r.top + r.height / 2);
+    reorderItem(dragItemId, c.dataset.id, e.clientX < r.left + r.width / 2);
   });
 
   // 图层类型角标定义（提到循环外，避免每张卡片都重建一遍对象）
@@ -4200,6 +4210,7 @@
      设置弹窗
      ============================================================ */
   const setMask = $("#setMask");
+  const globalSetMask = $("#globalSetMask");
   let setDir = $("#setDir");       // let：IME 自愈时会整节点替换（见 IME 模块）
   const setClick = $("#setClick");
   const setSize = $("#setSize");
@@ -4241,6 +4252,11 @@
       for (const t of state.trash) bytes += Number(t.size) || 0;
       trashSizeText.textContent = "回收站当前 " + state.trash.length + " 项 · " + fmtSize(bytes);
     }
+    setMask.hidden = false;
+  }
+  function closeSettings() { setMask.hidden = true; }
+
+  function openGlobalSettings() {
     const verEl = $("#verText");
     if (verEl) {
       verEl.textContent = "MuMu助手 v" + REQUIRED_SCRIPT_VERSION +
@@ -4249,12 +4265,15 @@
           : " · 未连接 PS（脚本未加载）");
     }
     markThemeChips(settings.theme || "midgray");
-    setMask.hidden = false;
+    if (globalSetMask) globalSetMask.hidden = false;
   }
-  function closeSettings() { setMask.hidden = true; }
+  function closeGlobalSettings() { if (globalSetMask) globalSetMask.hidden = true; }
 
   $("#settingsBtn").addEventListener("click", openSettings);
   setMask.addEventListener("mousedown", (e) => { if (e.target === setMask) closeSettings(); });
+  const globalSettingsBtn = $("#globalSettingsBtn");
+  if (globalSettingsBtn) globalSettingsBtn.addEventListener("click", openGlobalSettings);
+  if (globalSetMask) globalSetMask.addEventListener("mousedown", (e) => { if (e.target === globalSetMask) closeGlobalSettings(); });
 
   // 作者 VX：点击复制到剪贴板
   const authorVx = $("#authorVx");
@@ -5528,11 +5547,29 @@
      ============================================================ */
   const toastEl = $("#toast");
   let toastTimer = null;
-  function toast(msg, err) {
-    toastEl.textContent = msg;
-    toastEl.className = "toast show" + (err ? " err" : "");
+  function toast(msg, err, action) {
+    let hold = err ? 4000 : 2200;
+    toastEl.innerHTML = "";
+    const txt = document.createElement("span");
+    txt.textContent = msg;
+    toastEl.appendChild(txt);
+    if (action && action.label && typeof action.onClick === "function") {
+      const actBtn = document.createElement("button");
+      actBtn.type = "button";
+      actBtn.className = "toast-act";
+      actBtn.textContent = action.label;
+      actBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        try { action.onClick(); } catch (eAct) {}
+        toastEl.className = "toast";
+        toastEl.innerHTML = "";
+      });
+      toastEl.appendChild(actBtn);
+      hold = 6000;
+    }
+    toastEl.className = "toast show" + (err ? " err" : "") + (action ? " has-act" : "");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastEl.className = "toast"; }, err ? 4000 : 2200);
+    toastTimer = setTimeout(() => { toastEl.className = "toast"; toastEl.innerHTML = ""; }, hold);
   }
   // 顶层错误兜底用（定义在文件最前，那时 toast 还没就绪，所以走这个钩子）
   window.__mumuFatalToast = function (m) { toast("脚本异常：" + m + "（请重开面板）", true); };
@@ -5788,6 +5825,7 @@
     if (e.key === "Escape") {
       closeCatMenu(); closeCtx();
       if (!setMask.hidden) closeSettings();
+      if (globalSetMask && !globalSetMask.hidden) closeGlobalSettings();
       if (!confMask.hidden) finishConfirm(false);
       // 输入弹窗焦点不在输入框内时，Escape 也应能关闭（原来关不掉）
       if (!modalMask.hidden) finishModal(null);
@@ -5899,6 +5937,7 @@
     // 保险：确保所有弹层初始是关闭的（不依赖 HTML 上的 hidden 属性）
     modalMask.hidden = true;
     setMask.hidden = true;
+    if (globalSetMask) globalSetMask.hidden = true;
     confMask.hidden = true;
     ctxMenu.hidden = true;
     catMenu.hidden = true;
@@ -6002,11 +6041,88 @@
       payload: payload,
       esc: esc,
       toast: toast,
+      askText: askText,
+      askConfirm: askConfirm,
       ensureHost: function () { return ensureHost(); },
       mock: MOCK,
       isCEP: isCEP,
       fs: NODEIO && NODEIO.fs ? NODEIO.fs : null,
-      path: NODEIO && NODEIO.path ? NODEIO.path : null
+      path: NODEIO && NODEIO.path ? NODEIO.path : null,
+      platform: (function () {
+        try { return (typeof process !== "undefined" && process.platform) || ""; } catch (ePlat2) { return ""; }
+      })(),
+      hostname: function () {
+        try {
+          const osMod = require("os");
+          if (osMod && typeof osMod.hostname === "function") return String(osMod.hostname() || "");
+        } catch (eHostName) {}
+        try {
+          return String((typeof process !== "undefined" && process.env && (process.env.COMPUTERNAME || process.env.HOSTNAME)) || "");
+        } catch (eHostName2) { return ""; }
+      },
+      getSetting: function (key, fallback) {
+        try {
+          if (key && Object.prototype.hasOwnProperty.call(settings, key) && settings[key] !== undefined) return settings[key];
+        } catch (eGet) {}
+        return fallback;
+      },
+      setSetting: function (key, value) {
+        try {
+          if (!key) return false;
+          settings[key] = value;
+          saveSettings();
+          return true;
+        } catch (eSet) { return false; }
+      },
+      hashBuffer: function (buf) {
+        try {
+          const crypto2 = require("crypto");
+          return crypto2.createHash("sha1").update(buf).digest("hex");
+        } catch (eHash) {
+          try {
+            const u8 = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength || buf.length || 0);
+            let h = 2166136261;
+            for (let i = 0; i < u8.length; i++) { h ^= u8[i]; h = Math.imul(h, 16777619) >>> 0; }
+            return ("00000000" + h.toString(16)).slice(-8) + ":" + u8.length;
+          } catch (eHash2) { return ""; }
+        }
+      },
+      openFolder: function (folderPath) {
+        try {
+          const fp = String(folderPath || "");
+          if (!fp || !NODEIO || !NODEIO.cp) return false;
+          const cp3 = NODEIO.cp;
+          let plat = "";
+          try { plat = (typeof process !== "undefined" && process.platform) || ""; } catch (ePlat3) {}
+          if (plat === "win32") cp3.execFile("explorer.exe", [NODEIO.path ? NODEIO.path.normalize(fp) : fp]);
+          else if (plat === "darwin") cp3.execFile("open", [fp]);
+          else cp3.execFile("xdg-open", [fp]);
+          return true;
+        } catch (eOpen) { return false; }
+      },
+      configDir: function () {
+        try {
+          const fp = settingsFilePath();
+          return fp && NODEIO && NODEIO.path ? NODEIO.path.dirname(fp) : "";
+        } catch (eCfg) { return ""; }
+      },
+      revealFile: function (filePath) {
+        try {
+          const fp = String(filePath || "");
+          if (!fp || !NODEIO || !NODEIO.fs || !NODEIO.fs.existsSync(fp)) return false;
+          const cp2 = NODEIO.cp || require("child_process");
+          let plat = "";
+          try { plat = (typeof process !== "undefined" && process.platform) || ""; } catch (ePlat) {}
+          if (plat === "win32") {
+            cp2.execFile("explorer.exe", ["/select,", NODEIO.path ? NODEIO.path.normalize(fp) : fp]);
+          } else if (plat === "darwin") {
+            cp2.execFile("open", ["-R", fp]);
+          } else {
+            cp2.execFile("xdg-open", [NODEIO.path ? NODEIO.path.dirname(fp) : "."]);
+          }
+          return true;
+        } catch (eReveal) { return false; }
+      }
     };
   } catch (eBridge) {}
 

@@ -348,9 +348,20 @@ input, textarea {
 .card-star.on { color: #ffd43b; }
 .card-star.on:hover { color: #fab005; }
 
-/* 拖拽排序：插入位置指示条 */
-.card.drop-before { box-shadow: 0 -3px 0 0 var(--accent); }
-.card.drop-after  { box-shadow: 0 3px 0 0 var(--accent); }
+/* 拖拽排序：插入位置指示条（卡片左侧 / 右侧，独立元素盖在缩略图上方，避免被卡片内容遮住） */
+.card-drop-bar {
+  display: none;
+  position: absolute;
+  top: 0; bottom: 0;
+  width: 4px;
+  background: var(--accent);
+  box-shadow: 0 0 10px 2px var(--accent);
+  border-radius: 2px;
+  z-index: 80;
+  pointer-events: none;
+}
+.card.drop-before .card-drop-bar { display: block; left: 0; }
+.card.drop-after  .card-drop-bar { display: block; right: 0; }
 
 /* 图层类型角标（文/调/组）：保真插入提示 */
 .card-badge {
@@ -523,6 +534,21 @@ input, textarea {
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.err { border-color: var(--danger); color: var(--danger); }
+.toast.has-act { pointer-events: auto; }
+.toast-act {
+  margin-left: 10px;
+  padding: 2px 8px;
+  background: transparent;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.toast-act:hover { background: var(--accent); color: #fff; }
 
 /* ---------------- 弹窗 ---------------- */
 .modal-mask {

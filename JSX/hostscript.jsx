@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.30";
+var PSL_SCRIPT_VERSION = "32.3.47";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -148,6 +148,184 @@ function PSL_SelectBrush(idx, path) {
         return "OK:" + target;
     } catch (e) {
         return "ERR:切换画笔失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 重命名 Photoshop 画笔分组（原生 Action Manager，直接改 PS 里的分组名）
+// groupPath 与面板分组标签一致：顶层为 "分组名"，嵌套为 "父分组 / 子分组"。
+// 注意：同一次 PS 会话里改名后 Brushes.psp 磁盘文件可能尚未刷新，
+// 面板侧要按索引顺序兜底匹配缩略图与导出分组。
+function PSL_RenameBrushGroup(groupPath, newName) {
+    try {
+        var target = String(groupPath == null ? "" : groupPath);
+        newName = String(newName == null ? "" : newName).replace(/^\s+|\s+$/g, "");
+        if (!target) return "ERR:不能重命名「全部分组」";
+        if (!newName) return "ERR:分组名称不能为空";
+        if (newName.length > 255) return "ERR:分组名称过长";
+
+        var ref = new ActionReference();
+        ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
+        ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+        var raw = executeActionGet(ref).getString(stringIDToTypeID("brushes"));
+        var root = eval("(" + raw + ")").brushes;
+
+        // 展平序号与 _pslBrushTree 一致：分组标题行也占 1 个序号
+        var flat = 0, foundIndex = 0, oldName = "";
+        function walk(nodes, parentLabel) {
+            if (!nodes || foundIndex) return;
+            for (var i = 0; i < nodes.length; i++) {
+                var nd = nodes[i];
+                flat++;
+                if (nd.children) {
+                    var nm = String(nd.name == null ? "" : nd.name);
+                    var label = parentLabel ? (parentLabel + " / " + nm) : nm;
+                    if (label === target) {
+                        foundIndex = flat;
+                        oldName = nm;
+                        return;
+                    }
+                    walk(nd.children, label);
+                    if (foundIndex) return;
+                }
+            }
+        }
+        walk(root, "");
+        if (!foundIndex) return "ERR:未找到该画笔分组（请刷新画笔列表后重试）";
+        if (newName === oldName) return "OK:UNCHANGED";
+
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putIndex(stringIDToTypeID("brush"), foundIndex);
+        d.putReference(stringIDToTypeID("null"), r);
+        d.putString(stringIDToTypeID("to"), newName);
+        executeAction(stringIDToTypeID("rename"), d, DialogModes.NO);
+        return "OK:" + newName;
+    } catch (e) {
+        return "ERR:重命名画笔分组失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 删除 Photoshop 画笔分组（原生 Action Manager delete，连同分组内画笔一起删除）
+// groupPath 与面板分组标签一致：顶层为 "分组名"，嵌套为 "父分组 / 子分组"。
+// 面板侧必须先做二次确认再调用；此操作直接作用于 PS，无法撤销。
+function PSL_DeleteBrushGroup(groupPath) {
+    try {
+        var target = String(groupPath == null ? "" : groupPath);
+        if (!target) return "ERR:不能删除「全部分组」";
+
+        var ref = new ActionReference();
+        ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
+        ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+        var raw = executeActionGet(ref).getString(stringIDToTypeID("brushes"));
+        var root = eval("(" + raw + ")").brushes;
+
+        // 展平序号与 _pslBrushTree / rename 一致：分组标题行也占 1 个序号
+        var flat = 0, foundIndex = 0, foundName = "";
+        function walk(nodes, parentLabel) {
+            if (!nodes || foundIndex) return;
+            for (var i = 0; i < nodes.length; i++) {
+                var nd = nodes[i];
+                flat++;
+                if (nd.children) {
+                    var nm = String(nd.name == null ? "" : nd.name);
+                    var label = parentLabel ? (parentLabel + " / " + nm) : nm;
+                    if (label === target) {
+                        foundIndex = flat;
+                        foundName = nm;
+                        return;
+                    }
+                    walk(nd.children, label);
+                    if (foundIndex) return;
+                }
+            }
+        }
+        walk(root, "");
+        if (!foundIndex) return "ERR:未找到该画笔分组（请刷新画笔列表后重试）";
+
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putIndex(stringIDToTypeID("brush"), foundIndex);
+        d.putReference(charIDToTypeID("null"), r);
+        executeAction(charIDToTypeID("Dlt "), d, DialogModes.NO);
+        return "OK:" + foundName;
+    } catch (e) {
+        return "ERR:删除画笔分组失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 兜底保存对话框：面板侧优先用 CEP 的 showSaveDialogEx，不可用时才调用这里
+function PSL_PickBrushExportPath(defaultName) {
+    try {
+        var name = String(defaultName == null ? "" : defaultName);
+        if (!name) name = "画笔分组.abr";
+        var f = new File(name);
+        f = f.saveDialog("导出画笔分组（.abr）", "ABR:*.abr");
+        if (!f) return "CANCEL";
+        var p = f.fsName;
+        if (!/\.abr$/i.test(p)) p += ".abr";
+        return "OK:" + p;
+    } catch (e) {
+        return "ERR:打开保存对话框失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 选择要导入的 .abr 画笔文件（返回绝对路径）
+function PSL_PickBrushImportPath() {
+    try {
+        var f = File.openDialog("导入画笔（.abr）", "ABR:*.abr");
+        if (!f) return "CANCEL";
+        var p = f.fsName;
+        if (!/\.abr$/i.test(p)) return "ERR:请选择 .abr 画笔文件";
+        return "OK:" + p;
+    } catch (e) {
+        return "ERR:打开文件对话框失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 导入 .abr 画笔文件到 Photoshop 当前画笔预设
+// 注意：PS 2025 的 app.open(.abr) 有时会抛出“打开选项不正确”，但画笔实际上已经导入成功，
+// 因此以导入前后画笔树数量变化为准，只要新增了画笔/分组就视为成功。
+function PSL_ImportBrushAbr(path) {
+    var oldDialogs = null;
+    try {
+        var p = String(path == null ? "" : path);
+        if (!p) return "ERR:未选择画笔文件";
+        var f = new File(p);
+        if (!f.exists) return "ERR:找不到画笔文件：" + p;
+        if (!/\.abr$/i.test(f.fsName)) return "ERR:只支持导入 .abr 画笔文件";
+
+        var beforeTree = _pslBrushTree();
+        var beforeBrushes = 0, beforeSets = 0;
+        for (var i = 0; i < beforeTree.length; i++) {
+            if (beforeTree[i].set) beforeSets++;
+            else beforeBrushes++;
+        }
+
+        var openErr = "";
+        oldDialogs = app.displayDialogs;
+        try {
+            app.displayDialogs = DialogModes.NO;
+            app.open(f);
+        } catch (eOpen) {
+            openErr = (eOpen && eOpen.message) ? eOpen.message : String(eOpen);
+        } finally {
+            try { app.displayDialogs = oldDialogs; } catch (eReset) {}
+        }
+
+        var afterTree = _pslBrushTree();
+        var afterBrushes = 0, afterSets = 0;
+        for (var j = 0; j < afterTree.length; j++) {
+            if (afterTree[j].set) afterSets++;
+            else afterBrushes++;
+        }
+        var added = afterBrushes - beforeBrushes;
+        var addedSets = afterSets - beforeSets;
+        if (added > 0) return "OK:" + added;
+        if (addedSets > 0) return "OK:1";
+        return "ERR:导入画笔失败" + (openErr ? "：" + openErr : "（文件可能不是有效的 .abr 画笔文件）");
+    } catch (e) {
+        try { if (oldDialogs !== null) app.displayDialogs = oldDialogs; } catch (e2) {}
+        return "ERR:导入画笔失败：" + (e && e.message ? e.message : e);
     }
 }
 
