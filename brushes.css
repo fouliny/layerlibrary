@@ -1,6 +1,6 @@
 /* ============================================================
    MuMu助手 — 画笔库板块（独立样式，不改动素材库布局）
-   兼容 PS2020（Chromium 61）：不使用 flex gap，网格用 grid-gap
+   兼容 PS2020（Chromium 61）：复用 styles.css 的 .toolbar/.side/.dropdown/.sort-bar
    ============================================================ */
 
 .mode-tabs {
@@ -38,11 +38,17 @@
   border-radius: 2px 2px 0 0;
 }
 
-/* 画笔模式：隐藏素材库的分类栏 / 工具栏 / 素材区 / 底栏，只展示画笔库 */
-body.mode-brush .side { display: none !important; }
+/* 画笔模式：只隐藏素材库内容，分类栏位置改由同宽度的画笔分组栏接管，切换时布局不跳 */
 body.mode-brush #app > .toolbar,
 body.mode-brush #app > .content,
 body.mode-brush #app > .footer { display: none !important; }
+
+.brush-side { display: none !important; }
+.brush-side .dd-item { cursor: pointer; }
+@media (min-width: 520px) {
+  body.mode-brush #catSidebar { display: none !important; }
+  body.mode-brush .brush-side { display: flex !important; }
+}
 
 .brush-view {
   flex: 1;
@@ -53,61 +59,33 @@ body.mode-brush #app > .footer { display: none !important; }
   background: var(--bg);
 }
 
-.brush-toolbar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  padding: 8px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
-}
-.brush-toolbar > * { margin-right: 6px; margin-bottom: 4px; margin-top: 4px; }
-.brush-toolbar > *:last-child { margin-right: 0; }
-
-.brush-group-wrap { flex: 0 0 auto; min-width: 0; }
-.brush-select {
-  height: 28px;
-  max-width: 150px;
-  padding: 0 6px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-family: inherit;
-  font-size: 11.5px;
-  outline: none;
-  cursor: pointer;
-}
-.brush-select:focus { border-color: var(--accent); }
-.brush-select option { background: var(--bg-2); color: var(--text); }
-
 .brush-search { flex: 1 1 110px; min-width: 0; }
-
 .brush-content { padding-bottom: 4px; }
 
 .brush-grid {
+  --brush-size: 120px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--brush-size, 120px), 1fr));
   grid-auto-rows: max-content;   /* 行高必须由卡片内容决定：素材多时不能把缩略图压没，只留文字 */
   grid-gap: 8px;
   gap: 8px;
   align-content: start;
   padding-right: 2px;
 }
-/* Chromium 61 不认 minmax 里的 auto-fill？支持；但老内核不支持 repeat(auto-fill, minmax()) 的极端窄宽度时用固定列兜底 */
-@supports not (grid-template-columns: repeat(auto-fill, minmax(92px, 1fr))) {
-  .brush-grid { grid-template-columns: repeat(3, 1fr); }
+/* 极端旧内核不支持 minmax(var()) 时用两列兜底 */
+@supports not (grid-template-columns: repeat(auto-fill, minmax(var(--brush-size, 120px), 1fr))) {
+  .brush-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
 .brush-card {
   position: relative;
   display: flex;
   flex-direction: column;
+  min-width: 0;
   background: var(--bg-2);
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -123,14 +101,14 @@ body.mode-brush #app > .footer { display: none !important; }
 }
 .brush-card.busy { opacity: .55; pointer-events: none; }
 
+/* 缩略图区域：宽度跟随卡片/滑块，高度按宽度比例自动伸缩（兼容 Chromium 61，不用 aspect-ratio） */
 .brush-thumb {
   position: relative;
-  flex: 0 0 auto;                /* 防止卡片被压缩时缩略图高度被挤成 0 */
-  height: 68px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  /* 固定深色棋盘底：笔尖缩略图是白色 bitmap，浅色面板主题下也必须看得清 */
+  flex: 0 0 auto;
+  width: 100%;
+  height: 0;
+  padding-bottom: 50%;
+  /* 固定深色棋盘底：缩略图是白色 bitmap，浅色面板主题下也必须看得清 */
   background:
     linear-gradient(45deg, #3a3a3a 25%, transparent 25%, transparent 75%, #3a3a3a 75%),
     linear-gradient(45deg, #3a3a3a 25%, transparent 25%, transparent 75%, #3a3a3a 75%);
@@ -139,9 +117,12 @@ body.mode-brush #app > .footer { display: none !important; }
   background-color: #444444;
   overflow: hidden;
 }
+.brush-thumb.brush-thumb-stroke { padding-bottom: 42%; }
+.brush-thumb + .brush-thumb { border-top: 1px solid var(--border); }
 .brush-thumb img {
-  width: 100%;
-  height: 100%;
+  position: absolute;
+  left: 0; top: 0;
+  width: 100%; height: 100%;
   display: block;
   object-fit: contain;
   pointer-events: none;
@@ -149,6 +130,9 @@ body.mode-brush #app > .footer { display: none !important; }
 }
 
 .brush-meta { padding: 5px 6px 6px; min-width: 0; }
+.brush-card.name-only .brush-meta { padding: 8px 8px; }
+.brush-card.name-only .brush-name { white-space: normal; word-break: break-word; overflow: visible; text-overflow: clip; }
+.brush-card.name-only .brush-group { display: none; }
 .brush-name {
   font-size: 11px;
   font-weight: 600;
@@ -208,16 +192,29 @@ body.mode-brush #app > .footer { display: none !important; }
   padding: 7px 10px;
   border-top: 1px solid var(--border);
   background: var(--bg);
-  text-align: center;
 }
-.brush-hint {
+.brush-size-row {
+  display: flex;
+  align-items: center;
+}
+.brush-size-label {
+  flex: 0 0 auto;
+  margin-right: 8px;
   font-size: 10.5px;
   color: var(--text-faint);
-  line-height: 1.4;
+  white-space: nowrap;
 }
-
-@media (max-width: 420px) {
-  .brush-search { flex: 1 1 100%; order: 9; margin-right: 0; }
-  .brush-group-wrap { flex: 1 1 auto; }
-  .brush-select { max-width: 100%; width: 100%; }
+.brush-size-row input[type="range"] {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+.brush-size-val {
+  flex: 0 0 auto;
+  width: 44px;
+  margin-left: 8px;
+  text-align: right;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
 }

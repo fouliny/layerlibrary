@@ -46,6 +46,11 @@
       </div>
     </div>
 
+    <!-- 画笔库左侧分组栏：与素材库分类栏同一位置/同宽，宽面板显示，窄面板收起 -->
+    <div class="side brush-side" id="brushSide">
+      <div class="side-list" id="brushSideList"></div>
+    </div>
+
     <div class="panel" id="app">
     <!-- 功能板块切换：素材库 / 画笔库（画笔库独立实现，不改动素材库逻辑） -->
     <div class="mode-tabs" id="modeTabs">
@@ -157,30 +162,43 @@
 
     <!-- 画笔库（独立板块，内容由 brushes.js 渲染） -->
     <div class="brush-view" id="brushView" hidden>
-      <div class="brush-toolbar">
-        <div class="brush-group-wrap">
-          <select id="brushGroupSel" class="brush-select" title="按画笔分组筛选">
-            <option value="">全部分组</option>
-          </select>
+      <div class="toolbar brush-toolbar">
+        <div class="dropdown" id="brushGroupDropdown">
+          <button class="dd-trigger" id="brushGroupTrigger" type="button" title="选择画笔分组">
+            <span class="dd-label" id="brushGroupLabel">全部分组</span>
+            <svg class="dd-caret" viewBox="0 0 24 24" width="12" height="12"><path fill="currentColor" d="M7 10l5 5 5-5z"/></svg>
+          </button>
+          <div class="dd-menu" id="brushGroupMenu" hidden></div>
         </div>
-        <div class="search brush-search">
-          <svg class="search-ico" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M21 21l-4.3-4.3M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z"/></svg>
-          <input type="text" id="brushSearchInput" placeholder="搜索画笔…" />
+        <div class="sort-bar brush-view-toggles" id="brushViewToggles" title="显示内容（可多选，至少保留一种）">
+          <button type="button" class="sort-key active" data-view="tip">笔尖</button>
+          <button type="button" class="sort-key" data-view="stroke">描边</button>
+          <button type="button" class="sort-key" data-view="name">名称</button>
         </div>
-        <button class="btn-ico" id="brushRefreshBtn" type="button" title="从 Photoshop 重新读取画笔列表">
-          <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
-        </button>
+        <div class="search-row brush-search-row">
+          <div class="search brush-search">
+            <svg class="search-ico" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M21 21l-4.3-4.3M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z"/></svg>
+            <input type="text" id="brushSearchInput" placeholder="搜索画笔…" />
+          </div>
+          <button class="btn-ico" id="brushRefreshBtn" type="button" title="从 Photoshop 重新读取画笔列表">
+            <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+          </button>
+        </div>
       </div>
       <div class="content brush-content">
         <div class="content-head">
           <span class="ch-title">画笔库</span>
           <span class="ch-count" id="brushCount">0</span>
         </div>
-        <div class="brush-grid" id="brushGrid"></div>
+        <div class="brush-grid" id="brushGrid" title="点击画笔即可在 PS 中切换"></div>
         <div class="brush-status" id="brushStatus">正在读取 Photoshop 画笔…</div>
       </div>
       <div class="brush-footer">
-        <span class="brush-hint">点击画笔即可在 PS 中切换 · 缩略图为画笔真实笔尖</span>
+        <div class="brush-size-row">
+          <span class="brush-size-label">缩略图</span>
+          <input type="range" id="brushSizeRange" min="80" max="260" step="4" title="调整画笔缩略图大小" />
+          <span class="brush-size-val" id="brushSizeVal">120 px</span>
+        </div>
       </div>
     </div>
 
