@@ -1,0 +1,5 @@
+ag-psd-abr.js
+
+Source: ag-psd v34.2.8 (https://github.com/Agamnentzar/ag-psd), MIT License (see ag-psd-abr.LICENSE.txt).
+Purpose: 仅打包 readAbr 导出，用于在 MuMuHelper 画笔库中读取 Photoshop 的 Brushes.psp / .abr 画笔预设数据（MIT 许可）。
+Build: esbuild entry.js --bundle --format=iife --global-name=agPsdAbr --target=chrome61 --minify --outfile=vendor/ag-psd-abr.js

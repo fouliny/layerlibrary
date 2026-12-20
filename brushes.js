@@ -1,6 +1,7 @@
 /* ============================================================
    MuMu助手 — 画笔库（独立板块）
    - 从 Photoshop 读取当前画笔预设树（分组 + 名称 + 索引）
+   - 读取当前 Photoshop 的 Brushes.psp，解析每支画笔的真实笔尖数据并绘制缩略图
    - 搜索 / 分组筛选 / 刷新
    - 点击画笔：在 PS 中切换到对应画笔
    依赖 main.js 暴露的最小桥接 window.__mumuBridge；不改素材库逻辑。
@@ -21,20 +22,20 @@
 
   if (!modeTabs || !brushView || !grid || !statusEl) return;
 
+  var THUMB_W = 144;
+  var THUMB_H = 72;
+  var fallbackThumbUrl = "";
+
   var state = {
     loaded: false,
     loading: false,
     selecting: false,
     error: "",
+    thumbError: "",
     all: [],
     activePath: "",
-    activeName: "",
-    manualMode: false
+    activeName: ""
   };
-
-  function currentMode() {
-    return document.body.classList.contains("mode-brush") ? "brushes" : "assets";
-  }
 
   function switchMode(mode) {
     var isBrush = mode === "brushes";
@@ -47,7 +48,6 @@
     if (isBrush && !state.loaded && !state.loading) {
       loadBrushes(false);
     } else if (isBrush && state.loaded) {
-      // 切回来时按当前筛选重绘一遍（PS 可能在切走期间改了画笔）
       renderGrid();
     }
   }
@@ -60,7 +60,7 @@
     });
   }
 
-  /* ---------------- 读取画笔 ---------------- */
+  /* ---------------- 读取画笔列表 ---------------- */
   function parseBrushList(raw) {
     var arr = JSON.parse(raw);
     if (!arr || !arr.length) throw new Error("Photoshop 没有返回任何画笔预设");
@@ -73,7 +73,8 @@
         i: idx,
         name: String(it.name == null ? "" : it.name),
         group: String(it.group == null ? "" : it.group),
-        path: String(it.path == null ? it.name : it.path)
+        path: String(it.path == null ? it.name : it.path),
+        thumb: ""
       });
     }
     if (!list.length) throw new Error("Photoshop 没有返回任何可用画笔");
@@ -91,19 +92,31 @@
       if (!bridge || !bridge.evalScript) throw new Error("面板桥接未就绪，请重载面板");
       if (bridge.mock) throw new Error("画笔库需要在 Photoshop 面板中使用");
 
-      // 和素材库一样：先确认 hostscript 已加载且为最新版本
       if (bridge.ensureHost) {
         try { await bridge.ensureHost(); } catch (eHost) {}
       }
       var res = await bridge.evalScript("PSL_GetBrushPresets()", 15000);
       var raw = bridge.payload ? bridge.payload(res) : res;
       var list = parseBrushList(raw);
+
+      // 真实缩略图：读取 Photoshop 当前画笔数据文件并解析；失败时降级为中性圆点，不影响列表和点击切换
+      state.thumbError = "";
+      try {
+        await attachRealThumbs(list);
+      } catch (eThumb) {
+        state.thumbError = (eThumb && eThumb.message) ? eThumb.message : String(eThumb);
+        for (var fi = 0; fi < list.length; fi++) list[fi].thumb = fallbackThumb();
+      }
+
       state.all = list;
       state.loaded = true;
       buildGroupOptions();
       renderGrid();
       if (manual && bridge.toast) {
         bridge.toast("已刷新画笔列表（" + list.length + " 支）");
+      }
+      if (state.thumbError && bridge.toast) {
+        bridge.toast("画笔缩略图读取失败：" + state.thumbError, true);
       }
     } catch (err) {
       state.error = (err && err.message) ? err.message : String(err);
@@ -134,8 +147,205 @@
       opt.textContent = groups[j];
       groupSel.appendChild(opt);
     }
-    // 如果上一次选的分组还在就保留
     if (prev && seen[prev]) groupSel.value = prev;
+  }
+
+  /* ---------------- 真实缩略图：读取 Brushes.psp + 绘制真实笔尖 ---------------- */
+  async function attachRealThumbs(list) {
+    if (!window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") {
+      throw new Error("缩略图解析组件未加载");
+    }
+    if (!bridge || !bridge.fs || typeof bridge.fs.readFileSync !== "function") {
+      throw new Error("本地文件读取不可用");
+    }
+
+    var pathRes = await bridge.evalScript("PSL_GetBrushDataPath()", 8000);
+    var dataPath = bridge.payload ? bridge.payload(pathRes) : pathRes;
+    if (!dataPath) throw new Error("没有找到 Photoshop 画笔数据文件");
+
+    var buf = bridge.fs.readFileSync(dataPath);
+    if (!buf || !buf.byteLength) throw new Error("画笔数据文件为空");
+    var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+    var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
+    if (!abr || !abr.brushes || !abr.brushes.length) throw new Error("画笔数据解析为空");
+
+    var sampleMap = {};
+    if (abr.samples) {
+      for (var si = 0; si < abr.samples.length; si++) {
+        var sm = abr.samples[si];
+        if (sm && sm.id) sampleMap[sm.id] = sm;
+      }
+    }
+
+    // 正常情况下 Brushes.psp 的画笔顺序/分组/名称与 Photoshop 画笔面板完全一致；
+    // 如果不一致（例如刚导入还没落盘），按“分组 + 名称”兜底匹配
+    var exact = abr.brushes.length === list.length;
+    if (exact) {
+      for (var ci = 0; ci < list.length; ci++) {
+        var cb = abr.brushes[ci];
+        var cg = cb.group ? cb.group.join(" / ") : "";
+        if (!cb || cb.name !== list[ci].name || cg !== list[ci].group) { exact = false; break; }
+      }
+    }
+    var byKey = {};
+    if (!exact) {
+      for (var bi = 0; bi < abr.brushes.length; bi++) {
+        var bb = abr.brushes[bi];
+        var bg = bb.group ? bb.group.join(" / ") : "";
+        var key = bg + "\u0001" + bb.name;
+        if (!byKey[key]) byKey[key] = bb;
+      }
+    }
+
+    for (var i = 0; i < list.length; i++) {
+      var dataBrush = exact ? abr.brushes[i] : byKey[(list[i].group || "未分组") + "\u0001" + list[i].name];
+      if (!dataBrush && !exact) dataBrush = byKey[list[i].group + "\u0001" + list[i].name];
+      list[i].thumb = renderBrushThumb(dataBrush, sampleMap);
+    }
+  }
+
+  function fallbackThumb() {
+    if (fallbackThumbUrl) return fallbackThumbUrl;
+    fallbackThumbUrl = canvasThumbUrl(renderComputedAlpha({ hardness: 0 }));
+    return fallbackThumbUrl;
+  }
+
+  function renderBrushThumb(b, sampleMap) {
+    if (!b || !b.shape) return fallbackThumb();
+    try {
+      var shape = b.shape;
+      if (shape.type === "sampled") {
+        var sample = sampleMap[shape.sampledData];
+        if (sample) return canvasThumbUrl(renderSampledAlpha(sample));
+      } else if (shape.type === "computed") {
+        return canvasThumbUrl(renderComputedAlpha(shape));
+      } else if (shape.type === "dynamic" || shape.type === "tips") {
+        return canvasThumbUrl(renderGenericAlpha(shape));
+      }
+    } catch (e) {
+      // 单支画笔解析失败不影响其他画笔
+    }
+    return fallbackThumb();
+  }
+
+  function canvasThumbUrl(alphaArr) {
+    try {
+      var c = document.createElement("canvas");
+      c.width = THUMB_W;
+      c.height = THUMB_H;
+      var ctx = c.getContext("2d");
+      if (!ctx) return fallbackThumb();
+      var img = ctx.createImageData(THUMB_W, THUMB_H);
+      var data = img.data;
+      for (var i = 0, p = 0; i < alphaArr.length && p < data.length; i++, p += 4) {
+        data[p] = 255;
+        data[p + 1] = 255;
+        data[p + 2] = 255;
+        data[p + 3] = alphaArr[i];
+      }
+      ctx.putImageData(img, 0, 0);
+      return c.toDataURL("image/png");
+    } catch (e) {
+      return fallbackThumb();
+    }
+  }
+
+  function bilinearAlpha(alpha, w, h, fx, fy) {
+    if (fx < 0 || fy < 0 || fx > w - 1 || fy > h - 1) return 0;
+    var x0 = Math.floor(fx);
+    var y0 = Math.floor(fy);
+    var x1 = Math.min(w - 1, x0 + 1);
+    var y1 = Math.min(h - 1, y0 + 1);
+    var tx = fx - x0;
+    var ty = fy - y0;
+    var a = alpha[y0 * w + x0];
+    var b = alpha[y0 * w + x1];
+    var c = alpha[y1 * w + x0];
+    var d = alpha[y1 * w + x1];
+    return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+  }
+
+  // 把画笔真实笔尖 alpha 位图缩放到 144×72 透明画布（白色笔尖）
+  function renderSampledAlpha(sample) {
+    var out = new Uint8Array(THUMB_W * THUMB_H);
+    var bounds = sample.bounds || {};
+    var w = bounds.w | 0;
+    var h = bounds.h | 0;
+    var alpha = sample.alpha;
+    if (!(w > 0 && h > 0) || !alpha || alpha.length < w * h) return out;
+
+    var maxW = THUMB_W - 16;
+    var maxH = THUMB_H - 12;
+    var scale = Math.min(maxW / w, maxH / h);
+    if (scale > 4) scale = 4; // 小笔尖最多放大 4 倍，避免过度失真
+    var dw = Math.max(1, Math.round(w * scale));
+    var dh = Math.max(1, Math.round(h * scale));
+    var ox = Math.floor((THUMB_W - dw) / 2);
+    var oy = Math.floor((THUMB_H - dh) / 2);
+
+    for (var dy = 0; dy < dh; dy++) {
+      for (var dx = 0; dx < dw; dx++) {
+        var val;
+        if (scale >= 1) {
+          // 放大：双线性插值，边缘平滑
+          val = bilinearAlpha(alpha, w, h, (dx + 0.5) / scale - 0.5, (dy + 0.5) / scale - 0.5);
+        } else {
+          // 缩小：像素区域盒式采样（最多 5×5），避免大图缩小时的锯齿/漏细节
+          var sx0 = dx / scale;
+          var sx1 = (dx + 1) / scale;
+          var sy0 = dy / scale;
+          var sy1 = (dy + 1) / scale;
+          var nx = Math.max(1, Math.min(5, Math.ceil(sx1 - sx0)));
+          var ny = Math.max(1, Math.min(5, Math.ceil(sy1 - sy0)));
+          var sum = 0;
+          var cnt = 0;
+          for (var j = 0; j < ny; j++) {
+            for (var i = 0; i < nx; i++) {
+              var fx = sx0 + (i + 0.5) * (sx1 - sx0) / nx - 0.5;
+              var fy = sy0 + (j + 0.5) * (sy1 - sy0) / ny - 0.5;
+              sum += bilinearAlpha(alpha, w, h, fx, fy);
+              cnt++;
+            }
+          }
+          val = cnt ? sum / cnt : 0;
+        }
+        if (val < 1) continue;
+        out[(oy + dy) * THUMB_W + (ox + dx)] = Math.round(val);
+      }
+    }
+    return out;
+  }
+
+  function renderComputedAlpha(shape) {
+    var out = new Uint8Array(THUMB_W * THUMB_H);
+    var hard = shape && typeof shape.hardness === "number" ? shape.hardness : 0;
+    if (hard > 1) hard = hard / 100;
+    if (hard < 0) hard = 0;
+    var cx = THUMB_W / 2;
+    var cy = THUMB_H / 2;
+    var r = 30;
+    for (var y = 0; y < THUMB_H; y++) {
+      for (var x = 0; x < THUMB_W; x++) {
+        var dx = x + 0.5 - cx;
+        var dy = y + 0.5 - cy;
+        var d = Math.sqrt(dx * dx + dy * dy) / r;
+        if (d >= 1) continue;
+        var a;
+        if (hard >= 0.99 || d <= hard) {
+          a = 1;
+        } else {
+          var t = (d - hard) / (1 - hard);
+          a = Math.pow(1 - t, 1.6);
+        }
+        out[y * THUMB_W + x] = Math.round(a * 255);
+      }
+    }
+    return out;
+  }
+
+  // 兼容旧版 ABR 可能出现的动态/可腐蚀笔尖：画一个中性圆点（当前 PS 默认画笔里没有这两种）
+  function renderGenericAlpha(shape) {
+    return renderComputedAlpha({ hardness: 0.7 });
   }
 
   /* ---------------- 渲染 ---------------- */
@@ -216,7 +426,11 @@
 
     var thumb = document.createElement("div");
     thumb.className = "brush-thumb";
-    thumb.innerHTML = previewSvg(item);
+    var img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.src = item.thumb || fallbackThumb();
+    thumb.appendChild(img);
     card.appendChild(thumb);
 
     var meta = document.createElement("div");
@@ -277,7 +491,6 @@
       state.activeName = name;
       updateActiveCard();
 
-      // 滚动定位：如果当前筛选下看不到选中卡（例如之后清空筛选），仍能保持状态
       if (bridge.toast) bridge.toast("已在 PS 中切换到画笔：" + name);
     } catch (err) {
       var msg = (err && err.message) ? err.message : String(err);
@@ -286,76 +499,6 @@
       state.selecting = false;
       card.classList.remove("busy");
     }
-  }
-
-  /* ---------------- 示意缩略图（SVG，不依赖外部资源） ---------------- */
-  function seedOf(str) {
-    var h = 2166136261;
-    for (var i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return h >>> 0;
-  }
-  function nextRand(seedBox) {
-    seedBox.s = (Math.imul(seedBox.s, 1664525) + 1013904223) >>> 0;
-    return seedBox.s / 4294967296;
-  }
-  function round2(n) { return Math.round(n * 10) / 10; }
-
-  function previewSvg(item) {
-    var text = (item.name + " " + item.group + " " + item.path).toLowerCase();
-    var seedBox = { s: seedOf(item.path || item.name) || 12345 };
-    var baseY = 32 + (nextRand(seedBox) - 0.5) * 8;
-    var amp1 = -10 - nextRand(seedBox) * 10;
-    var amp2 = 6 + nextRand(seedBox) * 12;
-    var amp3 = -4 - nextRand(seedBox) * 10;
-    var w = 7 + Math.floor(nextRand(seedBox) * 7);
-    var d = "M 13 " + round2(baseY) +
-      " C 34 " + round2(baseY + amp1) + ", 52 " + round2(baseY + amp2) + ", 70 " + round2(baseY + amp1 * 0.35) +
-      " S 99 " + round2(baseY + amp3) + ", 107 " + round2(baseY + 1);
-
-    var parts = [];
-    var isSoft = /柔|soft|喷枪|airbrush/.test(text);
-    var isHard = /硬|hard|方头|尖头/.test(text);
-    var isDry = /干|dry|炭|charcoal|铅笔|pencil|粉笔|chalk|蜡笔|pastel/.test(text);
-    var isWet = /湿|wet|水彩|water|油|oil|墨|ink|混/.test(text);
-    var isSpecial = /特殊|special|散|spatter|星|star|云|cloud|叶|leaf|草|grass|烟|smoke|火|flame/.test(text);
-
-    if (isSoft) {
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + (w + 11) + '" stroke-linecap="round" opacity="0.22" style="filter:blur(4px)"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + (w + 2) + '" stroke-linecap="round" opacity="0.55" style="filter:blur(2px)"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + Math.max(3, w - 3) + '" stroke-linecap="round" opacity="0.72" style="filter:blur(0.8px)"/>');
-    } else if (isDry) {
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + (w - 1) + '" stroke-linecap="round" opacity="0.28"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + Math.max(2.5, w - 3) + '" stroke-linecap="round" stroke-dasharray="1.5 ' + (4 + Math.floor(nextRand(seedBox) * 4)) + '" opacity="0.85"/>');
-      for (var i = 0; i < 9; i++) {
-        var cx = 18 + nextRand(seedBox) * 84;
-        var cy = baseY - 16 + nextRand(seedBox) * 32;
-        var rr = 0.7 + nextRand(seedBox) * 1.5;
-        parts.push('<circle cx="' + round2(cx) + '" cy="' + round2(cy) + '" r="' + round2(rr) + '" fill="currentColor" opacity="' + round2(0.25 + nextRand(seedBox) * 0.5) + '"/>');
-      }
-    } else if (isWet) {
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + (w + 6) + '" stroke-linecap="round" opacity="0.2" style="filter:blur(2.5px)"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + w + '" stroke-linecap="round" opacity="0.5" style="filter:blur(0.9px)"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + Math.max(1.5, w * 0.28) + '" stroke-linecap="round" opacity="0.7" stroke-dasharray="' + (10 + Math.floor(nextRand(seedBox) * 12)) + ' 3"/>');
-    } else if (isSpecial) {
-      for (var j = 0; j < 14; j++) {
-        var sx = 14 + nextRand(seedBox) * 92;
-        var sy = 14 + nextRand(seedBox) * 40;
-        var sr = 1 + nextRand(seedBox) * 3.2;
-        parts.push('<circle cx="' + round2(sx) + '" cy="' + round2(sy) + '" r="' + round2(sr) + '" fill="currentColor" opacity="' + round2(0.3 + nextRand(seedBox) * 0.55) + '"/>');
-      }
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + Math.max(2, w - 3) + '" stroke-linecap="round" opacity="0.55"/>');
-    } else if (isHard) {
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + w + '" stroke-linecap="round" opacity="0.92"/>');
-      parts.push('<circle cx="107" cy="' + round2(baseY + 1) + '" r="' + round2(w / 2) + '" fill="currentColor" opacity="0.92"/>');
-    } else {
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + (w + 5) + '" stroke-linecap="round" opacity="0.2" style="filter:blur(2px)"/>');
-      parts.push('<path d="' + d + '" fill="none" stroke="currentColor" stroke-width="' + w + '" stroke-linecap="round" opacity="0.8"/>');
-      parts.push('<circle cx="107" cy="' + round2(baseY + 1) + '" r="' + round2(Math.max(2.5, w / 2 - 1)) + '" fill="currentColor" opacity="0.8"/>');
-    }
-    return '<svg viewBox="0 0 120 68" preserveAspectRatio="xMidYMid meet" aria-hidden="true">' + parts.join("") + "</svg>";
   }
 
   /* ---------------- 事件绑定 ---------------- */

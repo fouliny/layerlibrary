@@ -4,9 +4,9 @@
 cd "$(dirname "$0")" || exit 1
 DEST="$HOME/Library/Application Support/Adobe/CEP/extensions/com.pslib.layerlibrary"
 mkdir -p "$DEST" || exit 1
-cp -R CSXS JSX images index.html main.js styles.css brushes.js brushes.css "$DEST/" 2>/dev/null
+cp -R CSXS JSX images vendor index.html main.js styles.css brushes.js brushes.css "$DEST/" 2>/dev/null
 if [ $? -ne 0 ]; then
-  echo "部署失败:请确认解压完整(需要 CSXS/JSX/images/index.html/main.js/styles.css/brushes.js/brushes.css)"
+  echo "部署失败:请确认解压完整(需要 CSXS/JSX/images/vendor/index.html/main.js/styles.css/brushes.js/brushes.css)"
   exit 1
 fi
 # 启用未签名扩展(PS 2020~2026 对应 CSXS.9 ~ CSXS.13)

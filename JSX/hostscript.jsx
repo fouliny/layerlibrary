@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.28";
+var PSL_SCRIPT_VERSION = "32.3.29";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -73,6 +73,35 @@ function _pslBrushTree() {
     }
     walk(root, "", "");
     return list;
+}
+
+// 画笔库缩略图数据源：定位当前 Photoshop 的 Brushes.psp（内含画笔预设的真实形状数据）
+// 路径随 PS 版本年份变化（PS 2025 → Adobe Photoshop 2025），优先按 app.version 推算，再扫描兜底
+function PSL_GetBrushDataPath() {
+    try {
+        var ud = Folder.userData.fsName;
+        var major = parseInt(String(app.version).split(".")[0], 10);
+        var year = major + 1999;
+        var direct = ud + "/Adobe/Adobe Photoshop " + year + "/Adobe Photoshop " + year + " Settings/Brushes.psp";
+        if (new File(direct).exists) return "OK:" + direct;
+        var adobe = new Folder(ud + "/Adobe");
+        if (adobe.exists) {
+            var items = adobe.getFiles();
+            for (var i = 0; i < items.length; i++) {
+                var f = items[i];
+                if (!(f instanceof Folder)) continue;
+                if (!/^Adobe Photoshop/i.test(f.name)) continue;
+                var p = f.fsName + "/" + f.name + " Settings/Brushes.psp";
+                if (new File(p).exists) return "OK:" + p;
+                // 个别版本设置目录名不带年份后缀，直接拼 Settings
+                var p2 = f.fsName + "/Settings/Brushes.psp";
+                if (new File(p2).exists) return "OK:" + p2;
+            }
+        }
+        return "ERR:未找到 Photoshop 画笔数据文件 Brushes.psp（" + direct + "）";
+    } catch (e) {
+        return "ERR:定位画笔数据文件失败：" + (e && e.message ? e.message : e);
+    }
 }
 
 function PSL_GetBrushPresets() {

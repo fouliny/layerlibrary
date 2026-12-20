@@ -93,6 +93,7 @@ body.mode-brush #app > .footer { display: none !important; }
   overflow-x: hidden;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  grid-auto-rows: max-content;   /* 行高必须由卡片内容决定：素材多时不能把缩略图压没，只留文字 */
   grid-gap: 8px;
   gap: 8px;
   align-content: start;
@@ -124,20 +125,28 @@ body.mode-brush #app > .footer { display: none !important; }
 
 .brush-thumb {
   position: relative;
+  flex: 0 0 auto;                /* 防止卡片被压缩时缩略图高度被挤成 0 */
   height: 68px;
   display: flex;
   align-items: center;
   justify-content: center;
+  /* 固定深色棋盘底：笔尖缩略图是白色 bitmap，浅色面板主题下也必须看得清 */
   background:
-    linear-gradient(45deg, var(--thumb-bg) 25%, transparent 25%, transparent 75%, var(--thumb-bg) 75%),
-    linear-gradient(45deg, var(--thumb-bg) 25%, transparent 25%, transparent 75%, var(--thumb-bg) 75%);
+    linear-gradient(45deg, #3a3a3a 25%, transparent 25%, transparent 75%, #3a3a3a 75%),
+    linear-gradient(45deg, #3a3a3a 25%, transparent 25%, transparent 75%, #3a3a3a 75%);
   background-size: 12px 12px;
   background-position: 0 0, 6px 6px;
-  background-color: var(--card-hover);
+  background-color: #444444;
   overflow: hidden;
 }
-.brush-thumb svg { width: 100%; height: 100%; display: block; color: var(--text); }
-.brush-card.active .brush-thumb svg { color: #ffffff; }
+.brush-thumb img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
 
 .brush-meta { padding: 5px 6px 6px; min-width: 0; }
 .brush-name {
