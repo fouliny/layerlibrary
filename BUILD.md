@@ -6,7 +6,7 @@
 
 **项目一句话**：一个跑在 Adobe Photoshop 里的 CEP 扩展，把磁盘文件夹当素材库（分类=文件夹、素材=文件），提供秒开浏览、一键插入画布、插到人物后方、SMB 远程同步、自动更新。
 
-**当前版本**：`32.3.4`（真源：`JSX/hostscript.jsx` 的 `PSL_SCRIPT_VERSION`）
+**当前版本**：`33.0.0`（真源：`version.json`，由 `scripts/bump-version.ps1` 同步到各代码文件）
 
 ---
 
@@ -341,7 +341,7 @@ git push origin main
 build-release.bat
 ```
 做的事：从 `version.json` 取版本 → 跑 `scripts/check-version.ps1` 校验四处版本号一致 → 打包运行时文件 → `releases\MuMuHelper-v<版本>.zip`。
-包内固定 10 项：`CSXS/` `JSX/` `images/` `index.html` `main.js` `styles.css` 两个部署脚本 `README.md`（不含 BUILD.md / temp / releases）。
+包内固定目录与运行时文件：`CSXS/` `JSX/` `images/` `vendor/` `index.html` `main.js` `styles.css` `brushes.js` `brushes.css` `brush-abr.js` `brush-shared.js` 两个部署脚本 `README.md`（不含 BUILD.md / temp / releases）。
 打包后自检：
 ```
 Add-Type -AssemblyName System.IO.Compression.FileSystem
