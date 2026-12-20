@@ -6,7 +6,7 @@
 
 **项目一句话**：一个跑在 Adobe Photoshop 里的 CEP 扩展，把磁盘文件夹当素材库（分类=文件夹、素材=文件），提供秒开浏览、一键插入画布、插到人物后方、SMB 远程同步、自动更新。
 
-**当前版本**：`33.0.0`（真源：`version.json`，由 `scripts/bump-version.ps1` 同步到各代码文件）
+**当前版本**：`33.0.2`（真源：`version.json`，由 `scripts/bump-version.ps1` 同步到各代码文件）
 
 ---
 

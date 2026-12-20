@@ -233,6 +233,7 @@
     var stack = [];
     var presetIndex = 0;
     var presetCount = 0;
+    var looseNode = null;
     for (var i = 0; i < hlist.items.length; i++) {
       var item = hlist.items[i];
       var cls = item.val && item.val.cs ? item.val.cs.id : "";
@@ -248,9 +249,25 @@
         else roots.push(node);
         stack.push(node);
       } else if (cls === "preset") {
-        if (!stack.length) throw new Error("ABR 分组结构异常：preset 不在分组内");
-        stack[stack.length - 1].entries.push({ type: "brush", index: presetIndex, raw: raw });
-        stack[stack.length - 1].brushes.push(presetIndex);
+        var owner = stack.length ? stack[stack.length - 1] : null;
+        if (!owner) {
+          // 某些画笔数据里存在不在任何分组内的根级画笔（PS 面板显示为「未分组」）：
+          // 收进一个合成的「未分组」分组，避免整份数据无法导出/上传
+          if (!looseNode) {
+            looseNode = {
+              name: "未分组",
+              zuid: "4d554d55-0000-4000-8000-000000000001",
+              grupRaw: buildGrupItem("未分组", "4d554d55-0000-4000-8000-000000000001"),
+              groupEndRaw: buildGroupEndItem(),
+              entries: [],
+              brushes: []
+            };
+            roots.push(looseNode);
+          }
+          owner = looseNode;
+        }
+        owner.entries.push({ type: "brush", index: presetIndex, raw: raw });
+        owner.brushes.push(presetIndex);
         presetCount++;
         presetIndex++;
       } else if (cls === "groupEnd") {
@@ -308,8 +325,14 @@
     for (var i = 0; i < s.length; i++) arr.push(s.charCodeAt(i) & 255);
   }
   function writeClassId(arr, id) {
-    writeU32(arr, 0);
-    writeAscii(arr, id);
+    id = String(id);
+    if (id.length === 4) {
+      writeU32(arr, 0);
+      writeAscii(arr, id);
+    } else {
+      writeU32(arr, id.length);
+      writeAscii(arr, id);
+    }
   }
   function writeUnicode(arr, s) {
     s = String(s == null ? "" : s);
@@ -332,6 +355,14 @@
     writeClassId(a, "zuid");
     writeAscii(a, "TEXT");
     writeUnicode(a, zuid || "");
+    return new Uint8Array(a);
+  }
+  function buildGroupEndItem() {
+    var a = [];
+    writeAscii(a, "Objc");
+    writeUnicode(a, "");
+    writeClassId(a, "groupEnd");
+    writeU32(a, 0);
     return new Uint8Array(a);
   }
 

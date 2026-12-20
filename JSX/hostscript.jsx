@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "33.0.0";
+var PSL_SCRIPT_VERSION = "33.0.2";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -50,7 +50,18 @@ function _pslBrushJsonEsc(s) {
     return out;
 }
 
-function _pslBrushTree() {
+// 画笔树/预设 JSON 缓存：画笔多时 executeActionGet + eval 很慢，
+// 同一轮操作里会多次读取画笔树（选画笔、导入共享笔画、重命名/删除前后等），缓存后只读一次；
+// 导入/重命名/删除后主动失效，面板手动刷新时传 force=true 强制重读。
+var _PSL_BRUSH_TREE_CACHE = null;
+var _PSL_BRUSH_PRESETS_JSON = null;
+function _pslBrushCacheInvalidate() {
+    _PSL_BRUSH_TREE_CACHE = null;
+    _PSL_BRUSH_PRESETS_JSON = null;
+}
+
+function _pslBrushTree(force) {
+    if (!force && _PSL_BRUSH_TREE_CACHE) return _PSL_BRUSH_TREE_CACHE;
     var ref = new ActionReference();
     ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
     ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
@@ -72,6 +83,8 @@ function _pslBrushTree() {
         }
     }
     walk(root, "", "");
+    _PSL_BRUSH_TREE_CACHE = list;
+    _PSL_BRUSH_PRESETS_JSON = null;
     return list;
 }
 
@@ -104,8 +117,10 @@ function PSL_GetBrushDataPath() {
     }
 }
 
-function PSL_GetBrushPresets() {
+function PSL_GetBrushPresets(force) {
     try {
+        if (force) _pslBrushTree(true);
+        if (_PSL_BRUSH_PRESETS_JSON !== null) return "OK:[" + _PSL_BRUSH_PRESETS_JSON + "]";
         var tree = _pslBrushTree();
         var parts = [];
         for (var i = 0; i < tree.length; i++) {
@@ -115,10 +130,20 @@ function PSL_GetBrushPresets() {
                 '","group":"' + _pslBrushJsonEsc(e.group) +
                 '","path":"' + _pslBrushJsonEsc(e.path) + '"}');
         }
-        return "OK:[" + parts.join(",") + "]";
+        var json = parts.join(",");
+        _PSL_BRUSH_PRESETS_JSON = json;
+        return "OK:[" + json + "]";
     } catch (e) {
         return "ERR:读取画笔列表失败：" + (e && e.message ? e.message : e);
     }
+}
+
+function _pslFindBrushIndex(tree, wanted) {
+    if (!wanted) return -1;
+    for (var i = 0; i < tree.length; i++) {
+        if (!tree[i].set && tree[i].path === wanted) return i + 1;
+    }
+    return -1;
 }
 
 function PSL_SelectBrush(idx, path) {
@@ -133,10 +158,15 @@ function PSL_SelectBrush(idx, path) {
             (!wanted || tree[idx - 1].path === wanted)) {
             target = idx;
         }
-        if (target < 0 && wanted) {
-            for (var i = 0; i < tree.length; i++) {
-                if (!tree[i].set && tree[i].path === wanted) { target = i + 1; break; }
+        if (target < 0 && wanted) target = _pslFindBrushIndex(tree, wanted);
+        if (target < 0) {
+            // 缓存可能落后于 PS 里手动改动：强制刷新一次画笔树再找
+            tree = _pslBrushTree(true);
+            if (idx <= tree.length && tree[idx - 1] && !tree[idx - 1].set &&
+                (!wanted || tree[idx - 1].path === wanted)) {
+                target = idx;
             }
+            if (target < 0 && wanted) target = _pslFindBrushIndex(tree, wanted);
         }
         if (target < 0) return "ERR:未找到该画笔（画笔列表可能已变化，请点刷新按钮）";
         try { app.currentTool = "paintbrushTool"; } catch (eTool) {}
@@ -163,33 +193,15 @@ function PSL_RenameBrushGroup(groupPath, newName) {
         if (!newName) return "ERR:分组名称不能为空";
         if (newName.length > 255) return "ERR:分组名称过长";
 
-        var ref = new ActionReference();
-        ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
-        ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
-        var raw = executeActionGet(ref).getString(stringIDToTypeID("brushes"));
-        var root = eval("(" + raw + ")").brushes;
-
         // 展平序号与 _pslBrushTree 一致：分组标题行也占 1 个序号
-        var flat = 0, foundIndex = 0, oldName = "";
-        function walk(nodes, parentLabel) {
-            if (!nodes || foundIndex) return;
-            for (var i = 0; i < nodes.length; i++) {
-                var nd = nodes[i];
-                flat++;
-                if (nd.children) {
-                    var nm = String(nd.name == null ? "" : nd.name);
-                    var label = parentLabel ? (parentLabel + " / " + nm) : nm;
-                    if (label === target) {
-                        foundIndex = flat;
-                        oldName = nm;
-                        return;
-                    }
-                    walk(nd.children, label);
-                    if (foundIndex) return;
-                }
-            }
+        var tree = _pslBrushTree();
+        var foundIndex = 0, oldName = "";
+        for (var ti = 0; ti < tree.length; ti++) {
+            var te = tree[ti];
+            if (!te.set) continue;
+            var labelPath = String(te.path || "").split("\\").join(" / ");
+            if (labelPath === target) { foundIndex = ti + 1; oldName = te.name; break; }
         }
-        walk(root, "");
         if (!foundIndex) return "ERR:未找到该画笔分组（请刷新画笔列表后重试）";
         if (newName === oldName) return "OK:UNCHANGED";
 
@@ -199,6 +211,7 @@ function PSL_RenameBrushGroup(groupPath, newName) {
         d.putReference(stringIDToTypeID("null"), r);
         d.putString(stringIDToTypeID("to"), newName);
         executeAction(stringIDToTypeID("rename"), d, DialogModes.NO);
+        _pslBrushCacheInvalidate();
         return "OK:" + newName;
     } catch (e) {
         return "ERR:重命名画笔分组失败：" + (e && e.message ? e.message : e);
@@ -213,33 +226,14 @@ function PSL_DeleteBrushGroup(groupPath) {
         var target = String(groupPath == null ? "" : groupPath);
         if (!target) return "ERR:不能删除「全部分组」";
 
-        var ref = new ActionReference();
-        ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
-        ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
-        var raw = executeActionGet(ref).getString(stringIDToTypeID("brushes"));
-        var root = eval("(" + raw + ")").brushes;
-
-        // 展平序号与 _pslBrushTree / rename 一致：分组标题行也占 1 个序号
-        var flat = 0, foundIndex = 0, foundName = "";
-        function walk(nodes, parentLabel) {
-            if (!nodes || foundIndex) return;
-            for (var i = 0; i < nodes.length; i++) {
-                var nd = nodes[i];
-                flat++;
-                if (nd.children) {
-                    var nm = String(nd.name == null ? "" : nd.name);
-                    var label = parentLabel ? (parentLabel + " / " + nm) : nm;
-                    if (label === target) {
-                        foundIndex = flat;
-                        foundName = nm;
-                        return;
-                    }
-                    walk(nd.children, label);
-                    if (foundIndex) return;
-                }
-            }
+        var tree = _pslBrushTree();
+        var foundIndex = 0, foundName = "";
+        for (var ti = 0; ti < tree.length; ti++) {
+            var te = tree[ti];
+            if (!te.set) continue;
+            var labelPath = String(te.path || "").split("\\").join(" / ");
+            if (labelPath === target) { foundIndex = ti + 1; foundName = te.name; break; }
         }
-        walk(root, "");
         if (!foundIndex) return "ERR:未找到该画笔分组（请刷新画笔列表后重试）";
 
         var d = new ActionDescriptor();
@@ -247,6 +241,7 @@ function PSL_DeleteBrushGroup(groupPath) {
         r.putIndex(stringIDToTypeID("brush"), foundIndex);
         d.putReference(charIDToTypeID("null"), r);
         executeAction(charIDToTypeID("Dlt "), d, DialogModes.NO);
+        _pslBrushCacheInvalidate();
         return "OK:" + foundName;
     } catch (e) {
         return "ERR:删除画笔分组失败：" + (e && e.message ? e.message : e);
@@ -312,7 +307,7 @@ function PSL_ImportBrushAbr(path) {
             try { app.displayDialogs = oldDialogs; } catch (eReset) {}
         }
 
-        var afterTree = _pslBrushTree();
+        var afterTree = _pslBrushTree(true);
         var afterBrushes = 0, afterSets = 0;
         for (var j = 0; j < afterTree.length; j++) {
             if (afterTree[j].set) afterSets++;
