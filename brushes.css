@@ -56,6 +56,27 @@
 }
 .global-settings-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border-2); }
 .global-settings-btn svg { flex: 0 0 auto; margin-right: 4px; }
+/* 启动检查发现新版本：文字变「有可用更新」，按钮用醒目的橙红色，和普通灰色胶囊明显区分 */
+.global-settings-btn.has-update {
+  background: #ff6a2b;
+  border-color: #ffb08a;
+  color: #fff;
+  font-weight: 700;
+  box-shadow: 0 0 0 2px rgba(255, 106, 43, 0.28), 0 1px 6px rgba(255, 106, 43, 0.35);
+}
+.global-settings-btn.has-update:hover {
+  background: #ff5410;
+  border-color: #ffc4a6;
+  color: #fff;
+}
+.brush-cache-path {
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+  color: var(--text-dim);
+  font-size: 10px;
+  line-height: 1.45;
+}
 
 /* 板块设置按钮：放在各板块内容标题行右侧，与顶部栏的「全局设置」在位置、图标和文字上区分开 */
 .module-settings-btn {

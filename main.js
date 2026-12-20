@@ -562,7 +562,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "33.0.2";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "33.0.4";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4265,6 +4265,12 @@
           : " · 未连接 PS（脚本未加载）");
     }
     markThemeChips(settings.theme || "midgray");
+    if (_availableUpdateVersion && !_updating) {
+      const curStatus = updStatus ? String(updStatus.textContent || "") : "";
+      if (!curStatus) {
+        setUpdateStatus("发现新版本 v" + _availableUpdateVersion + "（当前 v" + REQUIRED_SCRIPT_VERSION + "），点击「检查更新」下载并安装。", "");
+      }
+    }
     if (globalSetMask) globalSetMask.hidden = false;
   }
   function closeGlobalSettings() { if (globalSetMask) globalSetMask.hidden = true; }
@@ -4578,10 +4584,11 @@
     return String(a).replace(/\/+$/, "") + "/" + String(b);
   }
 
-  // GitHub 更新检查用：CEP 的 fetch 可直接查询 API（20s 超时兜底，防网络卡死面板）
-  async function fetchRemote(url) {
+  // GitHub 更新检查用：CEP 的 fetch 可直接查询 API（默认 20s 超时兜底，防网络卡死面板）
+  async function fetchRemote(url, timeoutMs) {
     const ctrl = window.AbortController ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
+    const ms = (Number(timeoutMs) > 0) ? Number(timeoutMs) : 20000;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
     try {
       return await fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined });
     } finally {
@@ -5491,16 +5498,65 @@
       throw shownUpdateError(errText);
     }
   
+    let _availableUpdateVersion = "";
+    let _autoUpdateChecked = false;
+
+    // 全局设置按钮更新提示：文字变成「有可用更新」，按钮切到醒目橙红色
+    function setGlobalUpdateBadge(latest) {
+      _availableUpdateVersion = String(latest || "");
+      const btn = $("#globalSettingsBtn");
+      if (!btn) return;
+      const label = btn.querySelector("span");
+      if (label) label.textContent = "有可用更新";
+      btn.classList.add("has-update");
+      btn.title = "发现新版本 v" + _availableUpdateVersion + "，点击打开全局设置下载更新";
+    }
+    function clearGlobalUpdateBadge() {
+      _availableUpdateVersion = "";
+      const btn = $("#globalSettingsBtn");
+      if (!btn) return;
+      const label = btn.querySelector("span");
+      if (label) label.textContent = "全局设置";
+      btn.classList.remove("has-update");
+      btn.title = "全局设置（主题 / 检查更新 / 重载面板 / 关于）";
+    }
+
+    // 面板打开时静默检查一次 GitHub 最新版本：只发一次请求、6 秒超时，失败不重试不打扰
+    async function autoCheckForUpdateOnce() {
+      if (_autoUpdateChecked) return;
+      _autoUpdateChecked = true;
+      if (MOCK || !isCEP) return;
+      try {
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      } catch (eOnline) {}
+      try {
+        const resp = await fetchRemote("https://api.github.com/repos/fouliny/layerlibrary/releases/latest", 6000);
+        if (!resp || !resp.ok) return;
+        const data = await resp.json();
+        const tag = String((data && data.tag_name) || "");
+        const latest = String(tag).replace(/^v/i, "");
+        if (!/^\d+(\.\d+){0,2}$/.test(latest)) return;
+        if (verGt(latest, REQUIRED_SCRIPT_VERSION)) {
+          setGlobalUpdateBadge(latest);
+          console.log("[MuMu助手] 启动检查发现新版本 v" + latest);
+        }
+      } catch (eAutoCheck) {
+        // 网不好/超时只请求这一次：静默放弃，不重试、不弹窗、不影响面板
+        console.log("[MuMu助手] 启动检查更新失败（已跳过，不重试）：" + ((eAutoCheck && eAutoCheck.message) || eAutoCheck));
+      }
+    }
+
     async function checkForUpdate() {
       if (MOCK) { toast("演示模式无法检查更新", true); return; }
       if (_updating) return;
       _updating = true;
+      _autoUpdateChecked = true;   // 用户手动检查过，启动时不再重复发请求
       updateCheck.disabled = true;
       updateCheck.textContent = "检查中…";
       updateProgress.hidden = true;
       setUpdateStatus("（1/4）正在连接 GitHub 检查最新版本…", "");
       try {
-        // GitHub API 支持 CORS，CEP 的 fetch 可直接查询（fetchRemote 内部 20s 超时兜底）
+        // GitHub API 支持 CORS，CEP 的 fetch 可直接查询（fetchRemote 内部超时兜底）
         const resp = await fetchRemote("https://api.github.com/repos/fouliny/layerlibrary/releases/latest");
         if (!resp.ok) throw new Error("查询失败（HTTP " + resp.status + "）");
         const data = await resp.json();
@@ -5509,10 +5565,12 @@
         const latest = String(tag).replace(/^v/i, "");
         if (!/^\d+(\.\d+){0,2}$/.test(latest)) throw new Error("版本号解析失败（" + tag + "）");
         if (!verGt(latest, REQUIRED_SCRIPT_VERSION)) {
+          clearGlobalUpdateBadge();
           setUpdateStatus("✅ 已是最新版本 v" + REQUIRED_SCRIPT_VERSION + "，无需更新。", "ok");
           toast("已是最新版本 v" + REQUIRED_SCRIPT_VERSION);
           return;
         }
+        setGlobalUpdateBadge(latest);
         setUpdateStatus("发现新版本 v" + latest + "（当前 v" + REQUIRED_SCRIPT_VERSION + "），准备下载更新…", "");
         toast("发现新版本 v" + latest + "，正在下载更新…");
         updateCheck.textContent = "更新中…";
@@ -5972,6 +6030,11 @@
     //    彻底避免"开面板 = 一串串行 evalScript"导致的卡顿
     renderAll();
     if (initLoadingEl) initLoadingEl.hidden = true;
+
+    // 首帧渲染完成后静默检查一次 GitHub 最新版本（只发一次请求，失败不重试，避免网差拖慢面板）
+    if (isCEP && !MOCK) {
+      whenIdle(function () { autoCheckForUpdateOnce(); }, 1800);
+    }
 
     if (!isCEP) return;
 

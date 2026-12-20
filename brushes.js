@@ -38,6 +38,11 @@
   var brushSetShared = document.getElementById("brushSetShared");
   var brushSharedSyncBtn = document.getElementById("brushSharedSyncBtn");
   var brushSharedOpenBtn = document.getElementById("brushSharedOpenBtn");
+  var brushCachePathEl = document.getElementById("brushCachePath");
+  var brushCacheSummary = document.getElementById("brushCacheSummary");
+  var brushCacheOpenBtn = document.getElementById("brushCacheOpenBtn");
+  var brushCacheClearBtn = document.getElementById("brushCacheClearBtn");
+  var brushCacheStatus = document.getElementById("brushCacheStatus");
   var brushSharedStatus = document.getElementById("brushSharedStatus");
   var brushSharedSummary = document.getElementById("brushSharedSummary");
   var grid = document.getElementById("brushGrid");
@@ -74,6 +79,7 @@
     importing: false,
     deleting: false,
     publishing: false,
+    clearingCache: false,
     sharedSyncing: false,
     sharedItemsLoading: false,
     sharedItemsReady: false,
@@ -90,6 +96,7 @@
     localAll: [],
     sharedAll: [],
     importedThumbSets: [],
+    importedThumbCacheLoaded: false,
     ctxGroup: "",
     error: "",
     thumbError: "",
@@ -232,7 +239,11 @@
     updateViewButtons();
     applyBrushSize();
 
-    var savedMode = lsGet(LS_MODE);
+    var savedMode = String(getSettingValue("activeMode", "") || "");
+    if (savedMode !== "brushes" && savedMode !== "assets") {
+      // 稳定配置文件优先；旧版本配置里还没有 activeMode 时回退到 localStorage
+      savedMode = String(lsGet(LS_MODE) || "");
+    }
     return savedMode === "brushes" ? "brushes" : "assets";
   }
 
@@ -293,18 +304,26 @@
   /* ---------------- 模式切换 ---------------- */
   function switchMode(mode) {
     var isBrush = mode === "brushes";
-    lsSet(LS_MODE, isBrush ? "brushes" : "assets");
+    var modeKey = isBrush ? "brushes" : "assets";
+    lsSet(LS_MODE, modeKey);
+    // 同时写进 settings.json（稳定配置文件），重开 PS 或 localStorage 被清掉后仍能回到上次的板块
+    try {
+      if (bridge && typeof bridge.getSetting === "function" && typeof bridge.setSetting === "function") {
+        if (String(bridge.getSetting("activeMode", "") || "") !== modeKey) bridge.setSetting("activeMode", modeKey);
+      }
+    } catch (eModeSet) {}
     document.body.classList.toggle("mode-brush", isBrush);
     brushView.hidden = !isBrush;
     var tabs = modeTabs.querySelectorAll(".mode-tab");
     for (var i = 0; i < tabs.length; i++) {
-      tabs[i].classList.toggle("active", tabs[i].getAttribute("data-mode") === (isBrush ? "brushes" : "assets"));
+      tabs[i].classList.toggle("active", tabs[i].getAttribute("data-mode") === modeKey);
     }
     if (isBrush && !state.loaded && !state.loading) {
       loadBrushes(false);
     } else if (isBrush && state.loaded) {
       renderGroupUI();
-      renderGrid();
+      // 切回画笔库时保留已渲染的卡片，只有空网格才重建，避免来回切板块重复创建几百张卡片
+      if (!grid || !grid.children || !grid.children.length) renderGrid();
     }
     if (isBrush) ensureSharedItemsLoaded();
   }
@@ -524,8 +543,9 @@
       if (bridge.ensureHost) {
         try { await bridge.ensureHost(); } catch (eHost) {}
       }
-      // 面板首次打开 / 手动刷新时强制从 Photoshop 重新取树；其余操作复用宿主缓存，避免重复读巨量画笔
-      var forceTree = manual || !state.hostTreeQueried;
+      // 手动刷新才强制重新读取 Photoshop 画笔树；面板打开/切板块优先复用宿主缓存，
+      // 首次没有缓存时宿主会自动读取一次，之后重载面板也不用再等巨量画笔 JSON
+      var forceTree = !!manual;
       var res = await bridge.evalScript(forceTree ? "PSL_GetBrushPresets(true)" : "PSL_GetBrushPresets()", 15000);
       state.hostTreeQueried = true;
       var raw = bridge.payload ? bridge.payload(res) : res;
@@ -601,15 +621,248 @@
     return sampleMap;
   }
 
-  function readLocalAbrCached(dataPath) {
-    var sig = getFileStamp(dataPath);
-    if (_localAbrCache.abr && _localAbrCache.sig === sig) return _localAbrCache;
-    var buf = bridge.fs.readFileSync(dataPath);
+  function canSelectiveReadAbr() {
+    return !!(bridge && bridge.fs &&
+      typeof bridge.fs.openSync === "function" &&
+      typeof bridge.fs.readSync === "function" &&
+      typeof bridge.fs.closeSync === "function" &&
+      typeof bridge.fs.fstatSync === "function" &&
+      typeof Buffer !== "undefined");
+  }
+
+  function readExactSync(fsMod, fd, len, pos) {
+    var buf = Buffer.alloc(len);
+    var got = 0;
+    while (got < len) {
+      var n = 0;
+      try { n = fsMod.readSync(fd, buf, got, len - got, pos + got); } catch (eRead) { n = 0; }
+      if (!(n > 0)) break;
+      got += n;
+    }
+    return got === len ? buf : buf.slice(0, got);
+  }
+
+  // 只读取 ABR 的 desc/phry 元数据（跳过占体积 99% 的 samp 样本区），返回与完整解析相同结构的 brushes；
+  // 笔尖样本不在这里解码，等缩略图真正进入可视区域时再按 UUID 从 samp 区单独读取。
+  function readAbrMetaSelective(filePath, sig) {
+    if (!canSelectiveReadAbr() || !window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") return null;
+    var fsMod = bridge.fs;
+    var fd = fsMod.openSync(filePath, "r");
+    try {
+      var st = fsMod.fstatSync(fd);
+      var fileSize = st && st.size ? Number(st.size) : 0;
+      if (!(fileSize >= 16)) return null;
+      var magic = readExactSync(fsMod, fd, 4, 0);
+      if (magic.length < 4) return null;
+      var major = (magic[0] << 8) | magic[1];
+      var minor = (magic[2] << 8) | magic[3];
+      if (!(major === 9 || major === 10) || !(minor === 1 || minor === 2)) return null;
+      var hdr = Buffer.alloc(12);
+      var sections = {};
+      var o = 4;
+      while (o + 12 <= fileSize) {
+        if (fsMod.readSync(fd, hdr, 0, 12, o) < 12) break;
+        if (hdr[0] !== 0x38 || hdr[1] !== 0x42 || hdr[2] !== 0x49 || hdr[3] !== 0x4d) { o++; continue; }
+        var type = hdr.toString("latin1", 4, 8);
+        var size = hdr.readUInt32BE(8);
+        var start = o + 12;
+        var end = start + size;
+        if (end > fileSize) end = fileSize;
+        if (type === "samp" || type === "desc" || type === "phry" || type === "patt") {
+          sections[type] = { start: start, size: size, end: end };
+        }
+        o = end;
+        while (o % 4) o++;
+      }
+      if (!sections.desc || !sections.phry) return null;
+      if (sections.desc.size <= 0 || sections.desc.size > 16 * 1024 * 1024) return null;
+      if (sections.phry.size <= 0 || sections.phry.size > 8 * 1024 * 1024) return null;
+      var chunks = [Buffer.from(magic)];
+      var types = ["desc", "phry"];
+      for (var ti = 0; ti < types.length; ti++) {
+        var sec = sections[types[ti]];
+        var payload = readExactSync(fsMod, fd, sec.size, sec.start);
+        if (payload.length < sec.size) return null;
+        var sh = Buffer.alloc(12);
+        sh.write("8BIM", 0, "latin1");
+        sh.write(types[ti], 4, "latin1");
+        sh.writeUInt32BE(sec.size, 8);
+        chunks.push(sh);
+        chunks.push(payload);
+        var pad = (4 - (sec.size % 4)) % 4;
+        if (pad) chunks.push(Buffer.alloc(pad));
+      }
+      var metaBuf = Buffer.concat(chunks);
+      var abr = window.agPsdAbr.readAbr(new Uint8Array(metaBuf.buffer, metaBuf.byteOffset, metaBuf.length), { logMissingFeatures: false });
+      if (!abr || !abr.brushes || !abr.brushes.length) return null;
+      return {
+        filePath: filePath,
+        sig: sig,
+        abr: abr,
+        sampleMap: {},
+        sampleIndex: null,
+        samplePending: {},
+        sampleMissing: {},
+        _sampleQueue: [],
+        _sampleTimer: null,
+        sections: sections,
+        magic: Buffer.from(magic),
+        major: major,
+        minor: minor,
+        selective: true
+      };
+    } finally {
+      try { fsMod.closeSync(fd); } catch (eClose) {}
+    }
+  }
+
+  function readAbrFileCache(filePath, sig) {
+    if (!sig) sig = getFileStamp(filePath);
+    var selectiveErr = null;
+    try {
+      var meta = readAbrMetaSelective(filePath, sig);
+      if (meta) return meta;
+    } catch (eSel) {
+      selectiveErr = eSel;
+    }
+    // 旧格式 / 非 Node 环境：回退完整解析
+    var buf = bridge.fs.readFileSync(filePath);
     if (!buf || !buf.byteLength) throw new Error("画笔数据文件为空");
     var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
     var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
-    if (!abr || !abr.brushes || !abr.brushes.length) throw new Error("画笔数据解析为空");
-    _localAbrCache = { sig: sig, abr: abr, sampleMap: makeAbrSampleMap(abr) };
+    if (!abr || !abr.brushes || !abr.brushes.length) {
+      if (selectiveErr) throw selectiveErr;
+      throw new Error("画笔数据解析为空");
+    }
+    return {
+      filePath: filePath,
+      sig: sig,
+      abr: abr,
+      sampleMap: makeAbrSampleMap(abr),
+      sections: null,
+      selective: false
+    };
+  }
+
+  function getAbrSampleIndex(cache) {
+    if (cache.sampleIndex) return cache.sampleIndex;
+    var idx = {};
+    cache.sampleIndex = idx;
+    if (!cache.selective || !cache.sections || !cache.sections.samp || !canSelectiveReadAbr()) return idx;
+    var fsMod = bridge.fs;
+    var fd = null;
+    try {
+      fd = fsMod.openSync(cache.filePath, "r");
+      var sec = cache.sections.samp;
+      var cur = sec.start, end = sec.end;
+      var lenBuf = Buffer.alloc(4);
+      var idHead = Buffer.alloc(1);
+      while (cur + 4 <= end) {
+        if (fsMod.readSync(fd, lenBuf, 0, 4, cur) < 4) break;
+        var rawLen = lenBuf.readUInt32BE(0);
+        var padded = rawLen + ((4 - (rawLen % 4)) % 4);
+        var next = cur + 4 + padded;
+        if (next > end || next <= cur) next = end;
+        if (cur + 5 <= end && fsMod.readSync(fd, idHead, 0, 1, cur + 4) >= 1) {
+          var idLen = idHead[0];
+          if (idLen > 0 && idLen <= 255 && cur + 5 + idLen <= end) {
+            var idBuf = readExactSync(fsMod, fd, idLen, cur + 5);
+            if (idBuf.length === idLen) idx[idBuf.toString("latin1")] = { start: cur, end: next };
+          }
+        }
+        cur = next;
+      }
+    } catch (eIdx) {
+      console.warn("[MuMu助手] 建立画笔样本索引失败:", eIdx);
+    } finally {
+      if (fd !== null) { try { fsMod.closeSync(fd); } catch (eClose2) {} }
+    }
+    return idx;
+  }
+
+  function loadAbrSampleFromFile(cache, sampleId) {
+    if (!cache || !sampleId) return null;
+    if (cache.sampleMap && cache.sampleMap[sampleId]) return cache.sampleMap[sampleId];
+    if (!cache.selective || !canSelectiveReadAbr()) return null;
+    var idx = getAbrSampleIndex(cache);
+    var entry = idx[sampleId];
+    if (!entry) return null;
+    var fsMod = bridge.fs;
+    var fd = null;
+    try {
+      fd = fsMod.openSync(cache.filePath, "r");
+      var len = entry.end - entry.start;
+      var block = readExactSync(fsMod, fd, len, entry.start);
+      if (block.length < 5) return null;
+      var head = Buffer.alloc(16);
+      if (cache.magic) cache.magic.copy(head, 0);
+      else { head[0] = 0; head[1] = 10; head[2] = 0; head[3] = 2; }
+      head.write("8BIM", 4, "latin1");
+      head.write("samp", 8, "latin1");
+      head.writeUInt32BE(len, 12);
+      var pad = (4 - (len % 4)) % 4;
+      var full = pad ? Buffer.concat([head, block, Buffer.alloc(pad)]) : Buffer.concat([head, block]);
+      var abr = window.agPsdAbr.readAbr(new Uint8Array(full.buffer, full.byteOffset, full.length), { logMissingFeatures: false });
+      var smp = abr && abr.samples && abr.samples[0];
+      if (!smp) return null;
+      cache.sampleMap[sampleId] = smp;
+      return smp;
+    } catch (eSample) {
+      console.warn("[MuMu助手] 读取画笔样本失败:", sampleId, eSample);
+      return null;
+    } finally {
+      if (fd !== null) { try { fsMod.closeSync(fd); } catch (eClose3) {} }
+    }
+  }
+
+  function flushAbrSampleQueue(cache) {
+    cache._sampleTimer = null;
+    var q = cache._sampleQueue || [];
+    if (!q.length) return;
+    var sampleId = q.shift();
+    var smp = null;
+    try { smp = loadAbrSampleFromFile(cache, sampleId); } catch (eFlush) {}
+    if (cache.samplePending) delete cache.samplePending[sampleId];
+    if (!smp) {
+      cache.sampleMissing = cache.sampleMissing || {};
+      cache.sampleMissing[sampleId] = true;
+    } else {
+      try { refreshLoadedThumbs(); } catch (eRef) {}
+    }
+    if (q.length) {
+      cache._sampleTimer = setTimeout(function () { flushAbrSampleQueue(cache); }, 0);
+    }
+  }
+
+  function ensureAbrSample(cache, sampleId) {
+    if (!cache || !sampleId) return "missing";
+    if (cache.sampleMap && cache.sampleMap[sampleId]) return "ready";
+    if (cache.sampleMissing && cache.sampleMissing[sampleId]) return "missing";
+    if (!cache.selective) {
+      cache.sampleMissing = cache.sampleMissing || {};
+      cache.sampleMissing[sampleId] = true;
+      return "missing";
+    }
+    if (!cache.sections || !cache.sections.samp) {
+      cache.sampleMissing = cache.sampleMissing || {};
+      cache.sampleMissing[sampleId] = true;
+      return "missing";
+    }
+    cache.samplePending = cache.samplePending || {};
+    if (cache.samplePending[sampleId]) return "pending";
+    cache.samplePending[sampleId] = true;
+    cache._sampleQueue = cache._sampleQueue || [];
+    cache._sampleQueue.push(sampleId);
+    if (!cache._sampleTimer) {
+      cache._sampleTimer = setTimeout(function () { flushAbrSampleQueue(cache); }, 0);
+    }
+    return "pending";
+  }
+
+  function readLocalAbrCached(dataPath) {
+    var sig = getFileStamp(dataPath);
+    if (_localAbrCache.abr && _localAbrCache.sig === sig) return _localAbrCache;
+    _localAbrCache = readAbrFileCache(dataPath, sig);
     return _localAbrCache;
   }
 
@@ -668,6 +921,7 @@
         if (importedThumb) {
           list[i]._dataBrush = null;
           list[i]._sampleMap = sampleMap;
+          list[i]._sampleCache = cached;
           continue;
         }
       }
@@ -688,6 +942,7 @@
       }
       list[i]._dataBrush = dataBrush || null;
       list[i]._sampleMap = sampleMap;
+      list[i]._sampleCache = cached;
     }
   }
 
@@ -741,6 +996,8 @@
   }
 
   function loadImportedThumbCache() {
+    if (state.importedThumbCacheLoaded) return;
+    state.importedThumbCacheLoaded = true;
     try {
       if (!bridge || !bridge.fs) return;
       var fp = importedThumbCachePath();
@@ -760,7 +1017,7 @@
           });
         }
       }
-      if (loaded.length) {
+      if (loaded.length && !(state.importedThumbSets && state.importedThumbSets.length)) {
         state.importedThumbSets = loaded.slice(-8);
       }
     } catch (eLoad) {
@@ -962,18 +1219,9 @@
     if (cached && cached.filePath === localPath && cached.hash === hash && cached.sig === sig) {
       return { data: cached, parsed: false };
     }
-    var buf = bridge.fs.readFileSync(localPath);
-    if (!buf || !buf.byteLength) throw new Error("共享画笔包为空");
-    var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
-    var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
-    if (!abr || !abr.brushes || !abr.brushes.length) throw new Error("共享画笔包解析为空");
-    var data = {
-      filePath: localPath,
-      hash: hash,
-      sig: sig,
-      abr: abr,
-      sampleMap: makeAbrSampleMap(abr)
-    };
+    // 只解析 desc/phry 元数据，超大共享包（几百 MB）也不会整包读入内存；缩略图样本等可视时按需读取
+    var data = readAbrFileCache(localPath, sig);
+    data.hash = hash;
     _sharedAbrCache[pack.id] = data;
     return { data: data, parsed: true };
   }
@@ -1018,7 +1266,8 @@
           thumb: "",
           strokeThumb: "",
           _dataBrush: b,
-          _sampleMap: sampleMap
+          _sampleMap: sampleMap,
+          _sampleCache: res.data
         });
       }
       return { items: out, parsed: res.parsed };
@@ -1251,6 +1500,7 @@
         brushSharedSyncBtn.disabled = false;
         brushSharedSyncBtn.textContent = "同步共享画笔";
       }
+      try { refreshBrushCacheCounts(); } catch (eCacheCnt) {}
     }
   }
 
@@ -1667,6 +1917,8 @@
     if (brushSetShared) brushSetShared.value = state.sharedPath || "";
     updateSharedStatus("");
     updateSharedSummary();
+    refreshBrushCacheCounts();
+    setBrushCacheStatus("");
     if (brushSetMask) brushSetMask.hidden = false;
   }
   function closeBrushSettings() {
@@ -1795,6 +2047,159 @@
     });
   }
 
+  /* ---------------- 共享画笔缓存管理（查看占用 / 打开位置 / 删除缓存） ---------------- */
+  function formatCacheSize(bytes) {
+    bytes = Number(bytes) || 0;
+    if (bytes <= 0) return "0 B";
+    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + " GB";
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+    return Math.round(bytes) + " B";
+  }
+
+  function scanSharedBrushCache() {
+    var root = sharedCacheDir();
+    var files = [];
+    var totalBytes = 0;
+    if (!root || !bridge || !bridge.fs || !bridge.path) return { root: root || "", files: files, count: 0, bytes: 0 };
+    var walk = function (dir) {
+      var names = [];
+      try { names = bridge.fs.readdirSync(dir); } catch (eRd) { return; }
+      for (var i = 0; i < names.length; i++) {
+        var nm = String(names[i]);
+        var full = bridge.path.join(dir, nm);
+        var st = null;
+        try { st = bridge.fs.statSync(full); } catch (eSt) { continue; }
+        if (!st) continue;
+        if (st.isDirectory && st.isDirectory()) walk(full);
+        else if (/\.abr$/i.test(nm)) {
+          var size = Number(st.size) || 0;
+          totalBytes += size;
+          files.push({ path: full, size: size });
+        }
+      }
+    };
+    try { if (bridge.fs.existsSync(root)) walk(root); } catch (eScan) {}
+    return { root: root, files: files, count: files.length, bytes: totalBytes };
+  }
+
+  function setBrushCacheStatus(text, ok) {
+    if (!brushCacheStatus) return;
+    brushCacheStatus.hidden = !text;
+    brushCacheStatus.textContent = text || "";
+    brushCacheStatus.className = "remote-status" + (ok === undefined ? "" : ok ? " ok" : " err");
+  }
+
+  function refreshBrushCacheCounts() {
+    var info = scanSharedBrushCache();
+    if (brushCachePathEl) brushCachePathEl.textContent = info.root ? ("位置：" + info.root) : "无法定位缓存目录";
+    if (brushCacheSummary) brushCacheSummary.textContent = "当前缓存：" + info.count + " 个文件 · 占用 " + formatCacheSize(info.bytes);
+    if (brushCacheClearBtn) brushCacheClearBtn.disabled = info.count === 0;
+    return info;
+  }
+
+  function pruneEmptyCacheDirs(dir, keepRoot) {
+    var names = [];
+    try { names = bridge.fs.readdirSync(dir); } catch (eRd2) { return; }
+    for (var i = 0; i < names.length; i++) {
+      var full = bridge.path.join(dir, String(names[i]));
+      var st = null;
+      try { st = bridge.fs.statSync(full); } catch (eSt2) { continue; }
+      if (st && st.isDirectory && st.isDirectory()) {
+        pruneEmptyCacheDirs(full, false);
+        try {
+          if (bridge.fs.readdirSync(full).length === 0 && typeof bridge.fs.rmdirSync === "function") bridge.fs.rmdirSync(full);
+        } catch (eRm) {}
+      }
+    }
+    if (!keepRoot) {
+      try {
+        if (bridge.fs.readdirSync(dir).length === 0 && typeof bridge.fs.rmdirSync === "function") bridge.fs.rmdirSync(dir);
+      } catch (eRm2) {}
+    }
+  }
+
+  async function clearSharedBrushCache() {
+    if (state.clearingCache) return;
+    var info = refreshBrushCacheCounts();
+    if (!info.count) {
+      setBrushCacheStatus("当前没有可删除的缓存文件。", true);
+      if (bridge && bridge.toast) bridge.toast("当前没有可删除的缓存文件");
+      return;
+    }
+    var sizeTxt = formatCacheSize(info.bytes);
+    var msg = "将删除 " + info.count + " 个共享画笔缓存文件（占用 " + sizeTxt + "）。\n\n只删除本机缓存副本，不会删除共享目录里的原始 .abr，也不会删除你本地保存的画笔。删除后需要重新点「同步共享画笔」才会再次下载。\n\n位置：" + info.root;
+    var ok = false;
+    try {
+      if (bridge && typeof bridge.askConfirm === "function") ok = await bridge.askConfirm("删除共享画笔缓存", msg);
+      else ok = window.confirm(msg);
+    } catch (eAskCache) { ok = false; }
+    if (!ok) return;
+    state.clearingCache = true;
+    if (brushCacheClearBtn) brushCacheClearBtn.disabled = true;
+    try {
+      var deleted = 0, freed = 0;
+      for (var i = 0; i < info.files.length; i++) {
+        var f = info.files[i];
+        try {
+          bridge.fs.unlinkSync(f.path);
+          deleted++;
+          freed += Number(f.size) || 0;
+        } catch (eUnlinkCache) {
+          console.warn("[MuMu助手] 删除缓存文件失败:", f.path, eUnlinkCache);
+        }
+      }
+      pruneEmptyCacheDirs(info.root, true);
+      // 清单文件一起清掉，避免列表里还显示已经不存在的缓存包；state.json 保留，确保已导入 PS 的共享分组映射不丢、不会重复嵌套导入
+      try {
+        var manifestFile = bridge.path.join(info.root, "manifest.json");
+        if (bridge.fs.existsSync(manifestFile)) bridge.fs.unlinkSync(manifestFile);
+      } catch (eManifestDel) {}
+      _sharedAbrCache = {};
+      state.sharedItemsToken++;
+      state.sharedItemsLoading = false;
+      state.sharedItemsReady = true;
+      state.sharedAll = [];
+      state.sharedManifest = null;
+      updateSharedSummary();
+      if (state.loaded) rebuildMergedState();
+      refreshBrushCacheCounts();
+      var doneMsg = "已删除 " + deleted + " 个缓存文件，释放 " + formatCacheSize(freed) + "。需要时点「同步共享画笔」重新下载。";
+      setBrushCacheStatus(doneMsg, true);
+      if (bridge && bridge.toast) bridge.toast("已删除共享画笔缓存，释放 " + formatCacheSize(freed));
+    } catch (eClearCache) {
+      var errMsg = (eClearCache && eClearCache.message) ? eClearCache.message : String(eClearCache);
+      setBrushCacheStatus("删除缓存失败：" + errMsg, false);
+      if (bridge && bridge.toast) bridge.toast("删除缓存失败：" + errMsg, true);
+    } finally {
+      state.clearingCache = false;
+      refreshBrushCacheCounts();
+    }
+  }
+
+  if (brushCacheOpenBtn) {
+    brushCacheOpenBtn.addEventListener("click", function () {
+      try {
+        var root = sharedCacheDir();
+        if (!root) throw new Error("无法定位缓存目录");
+        if (!bridge || !bridge.fs) throw new Error("本地文件组件未加载");
+        if (!bridge.fs.existsSync(root)) {
+          var modCache = sharedMod();
+          if (modCache && bridge.path) modCache.ensureDir(bridge.fs, bridge.path, root);
+          else bridge.fs.mkdirSync(root);
+        }
+        if (!bridge.fs.existsSync(root)) throw new Error("无法创建缓存目录");
+        if (bridge.openFolder) bridge.openFolder(root);
+        else if (bridge.revealFile) bridge.revealFile(root);
+      } catch (eOpenCache) {
+        if (bridge && bridge.toast) bridge.toast("打开缓存位置失败：" + ((eOpenCache && eOpenCache.message) || eOpenCache), true);
+      }
+    });
+  }
+  if (brushCacheClearBtn) {
+    brushCacheClearBtn.addEventListener("click", function () { clearSharedBrushCache(); });
+  }
+
   function createCanvas(w, h) {
     var c = document.createElement("canvas");
     c.width = w;
@@ -1885,11 +2290,25 @@
     var url = "";
     try {
       if (item._dataBrush) {
-        url = isStroke
-          ? renderBrushStrokeThumb(item._dataBrush, item._sampleMap || {})
-          : renderBrushThumb(item._dataBrush, item._sampleMap || {});
+        var shape = item._dataBrush.shape || {};
+        var sid = shape.type === "sampled" ? String(shape.sampledData || "") : "";
+        var sampleState = "ready";
+        if (sid) {
+          var smap = item._sampleMap || (item._sampleCache && item._sampleCache.sampleMap) || {};
+          if (!smap[sid]) sampleState = ensureAbrSample(item._sampleCache, sid);
+        }
+        if (sampleState === "pending") {
+          // 超大 ABR 的单个笔尖样本正在后台按需读取：先占位不缓存，读完 refreshLoadedThumbs 自动换真图
+          return isStroke ? fallbackStrokeThumb() : fallbackThumb();
+        }
+        if (sampleState === "ready") {
+          if (item._sampleCache && item._sampleCache.sampleMap) item._sampleMap = item._sampleCache.sampleMap;
+          url = isStroke
+            ? renderBrushStrokeThumb(item._dataBrush, item._sampleMap || {})
+            : renderBrushThumb(item._dataBrush, item._sampleMap || {});
+        }
       }
-      if (!url) {
+      if (!url && item.source !== "shared") {
         var imp = lookupImportedThumb(item);
         if (imp) url = isStroke ? (imp.stroke || "") : (imp.tip || "");
       }
@@ -2888,6 +3307,7 @@
       if (!picked || picked === "CANCEL") return;
       var path = String(picked);
       if (!/\.abr$/i.test(path)) throw new Error("请选择 .abr 画笔文件");
+      try { loadImportedThumbCache(); } catch (ePreThumbCache) {}
 
       // 导入前先解析一份 .abr 用于当前会话的缩略图（PS 尚未把新画笔写回 Brushes.psp）
       var thumbSet = null;
@@ -2964,8 +3384,12 @@
   }
 
   if (brushSetMask) brushSetMask.hidden = true;
-  loadImportedThumbCache();
   loadSharedCache();
+  // 导入画笔缩略图缓存可能很大（base64 JSON），延迟到首屏渲染后再读，避免拖慢面板启动
+  setTimeout(function () {
+    loadImportedThumbCache();
+    try { refreshLoadedThumbs(); } catch (eImpRef) {}
+  }, 180);
   // 面板启动时把已记住的路径同步到输入框，避免没打开过设置弹窗时被空值覆盖
   if (brushSetSaveDir) brushSetSaveDir.value = state.saveDir || "";
   if (brushSetShared) brushSetShared.value = state.sharedPath || "";

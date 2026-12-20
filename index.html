@@ -408,6 +408,18 @@
         <div class="hint" id="brushSharedSummary" style="margin-top:4px;"></div>
       </div>
 
+      <div class="field">
+        <label>共享画笔缓存</label>
+        <div class="hint brush-cache-path" id="brushCachePath"></div>
+        <div class="hint" id="brushCacheSummary" style="margin-top:3px;"></div>
+        <div class="path-row" style="margin-top:6px;">
+          <button class="btn-flat" id="brushCacheOpenBtn" type="button" title="在资源管理器中打开缓存目录">打开缓存位置</button>
+          <button class="btn-danger" id="brushCacheClearBtn" type="button" title="删除同步到本机的共享画笔缓存副本，不影响共享目录原始画笔">删除缓存</button>
+        </div>
+        <div class="remote-status" id="brushCacheStatus"></div>
+        <div class="hint">缓存是同步到本机的共享画笔副本，删除后不影响共享目录里的原始画笔，也不会删除你本地保存的画笔；下次点「同步共享画笔」会重新下载。</div>
+      </div>
+
       <div class="hint" style="margin-top:2px;text-align:center;">两个位置都会记住；以上修改即时生效，点击面板外关闭</div>
     </div>
   </div>
