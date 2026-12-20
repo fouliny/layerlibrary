@@ -20,9 +20,106 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "32.3.27";
+var PSL_SCRIPT_VERSION = "32.3.28";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
+}
+
+// ------------------------------------------------------------
+// 画笔库：读取当前 Photoshop 画笔预设树 + 按索引/路径切换画笔
+// 注意：这里的“索引”是 Photoshop 画笔预设树展平后的 1 基序号，
+// 分组标题行也占一个位置（与 Action Manager select brush 的索引一致）。
+// 只读取/切换当前工具预设，不改文档内容；全部用 ES3 写法兼容老版 ExtendScript。
+// ------------------------------------------------------------
+function _pslBrushJsonEsc(s) {
+    s = String(s == null ? "" : s);
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c === 34) out += "\\\"";
+        else if (c === 92) out += "\\\\";
+        else if (c === 10) out += "\\n";
+        else if (c === 13) out += "\\r";
+        else if (c === 9) out += "\\t";
+        else if (c < 32) {
+            var hx = c.toString(16);
+            while (hx.length < 4) hx = "0" + hx;
+            out += "\\u" + hx;
+        } else out += s.charAt(i);
+    }
+    return out;
+}
+
+function _pslBrushTree() {
+    var ref = new ActionReference();
+    ref.putProperty(charIDToTypeID("Prpr"), stringIDToTypeID("brushes"));
+    ref.putEnumerated(charIDToTypeID("capp"), charIDToTypeID("Ordn"), charIDToTypeID("Trgt"));
+    var raw = executeActionGet(ref).getString(stringIDToTypeID("brushes"));
+    var root = eval("(" + raw + ")").brushes;
+    var list = [];
+    function walk(nodes, prefix, groupLabel) {
+        if (!nodes) return;
+        for (var i = 0; i < nodes.length; i++) {
+            var nd = nodes[i];
+            var nm = String(nd.name == null ? "" : nd.name);
+            if (nd.children) {
+                list.push({ set: true, name: nm, path: prefix + nm });
+                var nextGroup = groupLabel ? (groupLabel + " / " + nm) : nm;
+                walk(nd.children, prefix + nm + "\\", nextGroup);
+            } else {
+                list.push({ i: list.length + 1, name: nm, group: groupLabel, path: prefix + nm });
+            }
+        }
+    }
+    walk(root, "", "");
+    return list;
+}
+
+function PSL_GetBrushPresets() {
+    try {
+        var tree = _pslBrushTree();
+        var parts = [];
+        for (var i = 0; i < tree.length; i++) {
+            var e = tree[i];
+            if (e.set) continue;
+            parts.push('{"i":' + e.i + ',"name":"' + _pslBrushJsonEsc(e.name) +
+                '","group":"' + _pslBrushJsonEsc(e.group) +
+                '","path":"' + _pslBrushJsonEsc(e.path) + '"}');
+        }
+        return "OK:[" + parts.join(",") + "]";
+    } catch (e) {
+        return "ERR:读取画笔列表失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+function PSL_SelectBrush(idx, path) {
+    try {
+        idx = parseInt(idx, 10);
+        if (!(idx > 0)) return "ERR:画笔索引无效";
+        var tree = _pslBrushTree();
+        var wanted = String(path == null ? "" : path);
+        var target = -1;
+        // 优先使用面板刚读取到的索引；若树顺序变了，则按完整路径重新查找
+        if (idx <= tree.length && tree[idx - 1] && !tree[idx - 1].set &&
+            (!wanted || tree[idx - 1].path === wanted)) {
+            target = idx;
+        }
+        if (target < 0 && wanted) {
+            for (var i = 0; i < tree.length; i++) {
+                if (!tree[i].set && tree[i].path === wanted) { target = i + 1; break; }
+            }
+        }
+        if (target < 0) return "ERR:未找到该画笔（画笔列表可能已变化，请点刷新按钮）";
+        try { app.currentTool = "paintbrushTool"; } catch (eTool) {}
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putIndex(stringIDToTypeID("brush"), target);
+        d.putReference(stringIDToTypeID("null"), r);
+        executeAction(stringIDToTypeID("select"), d, DialogModes.NO);
+        return "OK:" + target;
+    } catch (e) {
+        return "ERR:切换画笔失败：" + (e && e.message ? e.message : e);
+    }
 }
 
 // ------------------------------------------------------------

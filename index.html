@@ -29,6 +29,7 @@
     })();
   </script>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="brushes.css" />
 </head>
 <body>
   <div class="body-wrap">
@@ -46,6 +47,11 @@
     </div>
 
     <div class="panel" id="app">
+    <!-- 功能板块切换：素材库 / 画笔库（画笔库独立实现，不改动素材库逻辑） -->
+    <div class="mode-tabs" id="modeTabs">
+      <button class="mode-tab active" type="button" data-mode="assets">素材库</button>
+      <button class="mode-tab" type="button" data-mode="brushes">画笔库</button>
+    </div>
     <!-- 顶部工具栏：分类下拉 + 同步状态 + 搜索 + 设置 -->
     <div class="toolbar">
       <div class="dropdown" id="catDropdown">
@@ -147,6 +153,35 @@
         <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M12 3v12m0-12 4 4m-4-4-4 4M5 21h14"/></svg>
         添加入库
       </button>
+    </div>
+
+    <!-- 画笔库（独立板块，内容由 brushes.js 渲染） -->
+    <div class="brush-view" id="brushView" hidden>
+      <div class="brush-toolbar">
+        <div class="brush-group-wrap">
+          <select id="brushGroupSel" class="brush-select" title="按画笔分组筛选">
+            <option value="">全部分组</option>
+          </select>
+        </div>
+        <div class="search brush-search">
+          <svg class="search-ico" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M21 21l-4.3-4.3M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16Z"/></svg>
+          <input type="text" id="brushSearchInput" placeholder="搜索画笔…" />
+        </div>
+        <button class="btn-ico" id="brushRefreshBtn" type="button" title="从 Photoshop 重新读取画笔列表">
+          <svg viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+        </button>
+      </div>
+      <div class="content brush-content">
+        <div class="content-head">
+          <span class="ch-title">画笔库</span>
+          <span class="ch-count" id="brushCount">0</span>
+        </div>
+        <div class="brush-grid" id="brushGrid"></div>
+        <div class="brush-status" id="brushStatus">正在读取 Photoshop 画笔…</div>
+      </div>
+      <div class="brush-footer">
+        <span class="brush-hint">点击画笔即可在 PS 中切换 · 缩略图为示意</span>
+      </div>
     </div>
 
     <div class="toast" id="toast"></div>
@@ -322,5 +357,6 @@
   </div>
 
   <script src="main.js"></script>
+  <script src="brushes.js"></script>
 </body>
 </html>

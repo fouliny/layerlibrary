@@ -560,7 +560,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "32.3.27";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "32.3.28";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -5994,6 +5994,20 @@
       }
     }, 60);
   }
+
+  // 供独立功能板块（如 brushes.js 画笔库）复用的最小桥接；不改变素材库任何逻辑
+  try {
+    window.__mumuBridge = {
+      evalScript: evalScript,
+      payload: payload,
+      esc: esc,
+      toast: toast,
+      ensureHost: function () { return ensureHost(); },
+      mock: MOCK,
+      isCEP: isCEP
+    };
+  } catch (eBridge) {}
+
   try {
     init();
   } catch (e) {
