@@ -1475,6 +1475,8 @@
       }
       if (loaded.length && !(state.importedThumbSets && state.importedThumbSets.length)) {
         state.importedThumbSets = loaded.slice(-8);
+        // 之前可能已经把本地画笔渲染成占位白点并缓存了，清掉让可见卡片重新套用导入缩略图
+        clearThumbCachePrefix("local:");
       }
     } catch (eLoad) {
       console.warn("[MuMu助手] 读取导入画笔缩略图缓存失败:", eLoad);
@@ -1699,8 +1701,18 @@
   function getManagedWrappers() {
     var out = [];
     var map = state.sharedMappings || {};
+    // 只有当前共享清单里仍存在的包才隐藏对应的 Photoshop 分组（由共享区展示）。
+    // 清理同步缓存后 manifest 为空，已导入 PS 的共享分组要继续按普通本地分组显示，
+    // 否则面板会少掉这些画笔，和 Photoshop 实际画笔面板对不上。
+    var active = {};
+    var packs = (state.sharedManifest && state.sharedManifest.packs) || [];
+    for (var p = 0; p < packs.length; p++) {
+      var pid = packs[p] && packs[p].id;
+      if (pid) active[String(pid)] = true;
+    }
     for (var id in map) {
       if (!Object.prototype.hasOwnProperty.call(map, id)) continue;
+      if (!active[String(id)]) continue;
       var w = map[id] && map[id].wrapper;
       if (w) out.push(String(w));
     }
@@ -2813,6 +2825,57 @@
     }
   }
 
+  // 清理同步缓存前，先把共享 .abr 里的真实笔尖/描边缩略图生成并保存到
+  // brush-import-thumbs.json；清理后已导入 PS 的共享分组会按普通本地分组显示，
+  // 此时 Brushes.psp 可能还没写入这些新导入画笔，靠这份缓存避免整组变成占位白点。
+  async function preserveSharedThumbsBeforeClear(cacheDir) {
+    var res = { saved: 0, failed: 0 };
+    if (!cacheDir || !bridge || !bridge.fs || !bridge.path) return res;
+    if (!window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") return res;
+    if (typeof bridge.fs.readFileSync !== "function") return res;
+    try { loadImportedThumbCache(); } catch (eLoadThumbs) {}
+    var map = state.sharedMappings || {};
+    var ids = Object.keys(map);
+    if (!ids.length) return res;
+    var changed = false;
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      var m = map[id];
+      if (!m || !m.wrapper) continue;
+      var rel = String(id).replace(/\//g, "\\");
+      var localPath = bridge.path.join(cacheDir, rel);
+      if (!bridge.fs.existsSync(localPath)) { res.failed++; continue; }
+      setBrushCacheStatus("正在保存共享画笔缩略图 " + (i + 1) + "/" + ids.length + "…");
+      await yieldToUI();
+      try {
+        var buf = bridge.fs.readFileSync(localPath);
+        if (!buf || !buf.byteLength) { res.failed++; continue; }
+        var bytes = new Uint8Array(buf.buffer, buf.byteOffset || 0, buf.byteLength);
+        var set = buildImportedThumbSet(bytes, localPath, { wrapperName: m.wrapper });
+        if (!set || !set.byKey || !Object.keys(set.byKey).length) { res.failed++; continue; }
+        var wrapperLow = String(m.wrapper).toLowerCase();
+        var kept = [];
+        for (var si = 0; si < state.importedThumbSets.length; si++) {
+          var oldSet = state.importedThumbSets[si];
+          if (oldSet && oldSet.wrapper === wrapperLow) continue;
+          kept.push(oldSet);
+        }
+        kept.push(set);
+        state.importedThumbSets = kept.slice(-8);
+        changed = true;
+        res.saved++;
+      } catch (eOneThumbSet) {
+        res.failed++;
+        console.warn("[MuMu助手] 保存共享画笔缩略图失败:", m.wrapper, eOneThumbSet);
+      }
+    }
+    if (changed) {
+      clearThumbCachePrefix("local:");
+      saveImportedThumbCache();
+    }
+    return res;
+  }
+
   async function clearSharedBrushCache() {
     if (state.clearingCache) return;
     var info = refreshBrushCacheCounts();
@@ -2828,7 +2891,7 @@
       return;
     }
     var sizeTxt = formatCacheSize(info.bytes);
-    var msg = "将清理 " + info.count + " 个同步下来的共享画笔文件（占用 " + sizeTxt + "）。\n\n只删除「画笔保存位置\\shared」里从共享位置下载的画笔副本，不会删除共享目录里的原始 .abr，也不会删除你画画用的 packs 画笔。清理后需要重新点「同步共享画笔」才会再次下载。\n\n位置：" + info.root;
+    var msg = "将清理 " + info.count + " 个同步下来的共享画笔文件（占用 " + sizeTxt + "）。\n\n只删除「画笔保存位置\\shared」里从共享位置下载的画笔副本，不会删除共享目录里的原始 .abr，也不会删除你画画用的 packs 画笔。之前已导入到 Photoshop 的共享分组仍会保留，并作为普通画笔分组继续显示（清理前会先保存这些画笔的缩略图，清理后仍显示真实缩略图，不会变成统一白点）。清理后需要重新点「同步共享画笔」才会再次下载。\n\n位置：" + info.root;
     var ok = false;
     try {
       if (bridge && typeof bridge.askConfirm === "function") ok = await bridge.askConfirm("清理同步画笔", msg);
@@ -2838,6 +2901,10 @@
     state.clearingCache = true;
     if (brushCacheClearBtn) brushCacheClearBtn.disabled = true;
     try {
+      // 先存缩略图再删 .abr，避免清理后 PS 里已导入的共享分组变成统一白点
+      try { await preserveSharedThumbsBeforeClear(info.root); } catch (ePreserveThumbs) {
+        console.warn("[MuMu助手] 清理前保存共享画笔缩略图失败:", ePreserveThumbs);
+      }
       var deleted = 0, freed = 0;
       for (var i = 0; i < info.files.length; i++) {
         var f = info.files[i];
@@ -2862,9 +2929,12 @@
       state.sharedAll = [];
       state.sharedManifest = null;
       updateSharedSummary();
-      if (state.loaded) rebuildMergedState();
+      if (state.loaded) {
+        clearThumbCachePrefix("local:");
+        rebuildMergedState();
+      }
       refreshBrushCacheCounts();
-      var doneMsg = "已清理 " + deleted + " 个同步画笔文件，释放 " + formatCacheSize(freed) + "。需要时点「同步共享画笔」重新下载。";
+      var doneMsg = "已清理 " + deleted + " 个同步画笔文件，释放 " + formatCacheSize(freed) + "。已导入到 PS 的共享分组仍保留，并已按普通分组显示；需要时再点「同步共享画笔」重新下载。";
       setBrushCacheStatus(doneMsg, true);
       if (bridge && bridge.toast) bridge.toast("已清理同步画笔，释放 " + formatCacheSize(freed));
     } catch (eClearCache) {
@@ -4718,8 +4788,10 @@
   }
 
   /* ---------------- 导入 .abr 画笔（导入到 Photoshop 当前画笔预设） ---------------- */
-  function buildImportedThumbSet(bytes, filePath) {
+  function buildImportedThumbSet(bytes, filePath, opts) {
     if (!window.agPsdAbr || typeof window.agPsdAbr.readAbr !== "function") return null;
+    opts = opts || {};
+    var wrapperName = opts.wrapperName == null ? "" : String(opts.wrapperName).replace(/^\s+|\s+$/g, "");
     var abr = window.agPsdAbr.readAbr(bytes, { logMissingFeatures: false });
     if (!abr || !abr.brushes || !abr.brushes.length) return null;
     var sampleMap = {};
@@ -4746,6 +4818,8 @@
         stroke: renderBrushStrokeThumb(b, sampleMap)
       };
       byKey[g + "\u0001" + b.name] = entry;
+      // 共享包是压平后导入 PS 的：清理同步缓存后本地分组名是 wrapper，直接按 wrapper 建索引
+      if (wrapperName && wrapperName !== g) byKey[wrapperName + "\u0001" + b.name] = entry;
       if (!nameBuckets[b.name]) nameBuckets[b.name] = [];
       nameBuckets[b.name].push(entry);
     }
@@ -4755,7 +4829,7 @@
         byName[nm] = nameBuckets[nm][0];
       }
     }
-    return { base: base, wrapper: "", byKey: byKey, byName: byName };
+    return { base: base, wrapper: wrapperName.toLowerCase(), byKey: byKey, byName: byName };
   }
 
   async function importBrushAbr() {
