@@ -557,6 +557,8 @@ input, textarea {
   display: flex; align-items: center; justify-content: center;
   z-index: 400;
 }
+/* 确认弹窗可能从设置弹窗里触发，层级必须高于设置弹窗和其他遮罩 */
+#confMask { z-index: 500; }
 .modal {
   width: 256px;
   max-width: calc(100vw - 24px);   /* 窄面板下弹窗不超出可视区 */

@@ -445,7 +445,7 @@
    * 从一个 Brushes.psp（或任何 ABR 9/10 文件）中裁出指定分组，生成可导入 PS 的 ABR。
    * @param {Uint8Array|ArrayBuffer} input 原始 ABR/Brushes.psp 字节
    * @param {string} groupLabel 分组显示路径（如 "特殊效果画笔" 或 "未标题画笔 / 未标题画笔"）
-   * @param {object} [opts] { groupOrdinal, brushCount, displayName } 用于同会话重命名后的兜底映射
+   * @param {object} [opts] { groupOrdinal, brushCount, displayName, selectedIndices } 用于同会话重命名后的兜底映射与按需裁剪
    * @returns {{bytes: Uint8Array, brushCount: number, sampleCount: number, patternCount: number, groupName: string}}
    */
   function buildGroupAbr(input, groupLabel, opts) {
@@ -479,8 +479,35 @@
     var brushOrder = [];
     var targetDisplayName = String(opts.displayName || target.name || "").replace(/^\s+|\s+$/g, "");
     if (!targetDisplayName) targetDisplayName = target.name;
-
+    var selected = null;
+    if (opts.selectedIndices && opts.selectedIndices.length) {
+      selected = {};
+      for (var selI = 0; selI < opts.selectedIndices.length; selI++) {
+        var selIdx = parseInt(opts.selectedIndices[selI], 10);
+        if (selIdx >= 0 && selIdx < desc.list.items.length) selected[selIdx] = true;
+      }
+    }
+    var allRaw = [];
+    function collectRaw(node) {
+      for (var ci = 0; ci < node.entries.length; ci++) {
+        var ce = node.entries[ci];
+        if (ce.type === "brush") allRaw[ce.index] = ce.raw;
+        else collectRaw(ce.node);
+      }
+    }
+    for (var cr = 0; cr < tree.roots.length; cr++) collectRaw(tree.roots[cr]);
+    function hasSelected(node) {
+      if (!selected) return true;
+      for (var hi = 0; hi < node.entries.length; hi++) {
+        var he = node.entries[hi];
+        if (he.type === "brush") {
+          if (selected[he.index]) return true;
+        } else if (hasSelected(he.node)) return true;
+      }
+      return false;
+    }
     function emitGroup(node, isTarget) {
+      if (selected && !hasSelected(node)) return false;
       if (isTarget) {
         newHierarchy.push(buildGrupItem(targetDisplayName, node.zuid));
       } else {
@@ -489,17 +516,38 @@
       for (var k = 0; k < node.entries.length; k++) {
         var e = node.entries[k];
         if (e.type === "brush") {
+          if (selected && !selected[e.index]) continue;
           newHierarchy.push(e.raw);
           brushOrder.push(e.index);
         } else {
           emitGroup(e.node, false);
         }
       }
+      // 把额外的画笔直接追加到目标分组里（用于跨分组移动时重建目标分组）
+      if (isTarget && opts.extraIndices && opts.extraIndices.length) {
+        for (var xi = 0; xi < opts.extraIndices.length; xi++) {
+          var xidx = parseInt(opts.extraIndices[xi], 10);
+          if (!(xidx >= 0 && xidx < desc.list.items.length)) continue;
+          if (brushOrder.indexOf(xidx) >= 0) continue;
+          var xraw = allRaw[xidx];
+          if (!xraw) throw new Error("要追加的画笔数据缺失");
+          newHierarchy.push(xraw);
+          brushOrder.push(xidx);
+        }
+      }
       if (!node.groupEndRaw) throw new Error("分组层级数据不完整");
       newHierarchy.push(node.groupEndRaw);
+      return true;
     }
+    if (selected && !hasSelected(target)) throw new Error("所选画笔不在该分组内");
     emitGroup(target, true);
+    if (!brushOrder.length) throw new Error("没有可导出的画笔");
+    return assembleAbr(bytes, info, desc, phry, newHierarchy, brushOrder, targetDisplayName);
+  }
 
+  // 组装最终 ABR：desc 只保留 brushOrder 里的预设，phry 使用 newHierarchy，样本/图案按引用裁剪
+  function assembleAbr(bytes, info, desc, phry, newHierarchy, brushOrder, displayName, opts) {
+    opts = opts || {};
     // 2) desc 预设列表：仅保留目标分组里的画笔，顺序与新 hierarchy 一致
     var descPrefix = bytes.subarray(info.secs.desc.start, desc.list.countOffset);
     var descParts = [descPrefix];
@@ -523,23 +571,100 @@
 
     // 4) samp / patt：按新 desc 中实际出现的 UUID 引用裁剪
     //    （descPayload 里文本是 UTF-16BE，键名是 ASCII，统一按字节匹配）
-    var samples = parseSamples(bytes, info.secs.samp);
+    //    支持传入外部 samp 索引 + 按需读取函数：跨分组移动时不用把 400MB+ 的 Brushes.psp 整体读进内存
+    var samples = opts.sampleEntries ? opts.sampleEntries : parseSamples(bytes, info.secs.samp);
+    var keptSampleEntries = [];
+    for (var si = 0; si < samples.length; si++) {
+      if (bytesContains(descPayload, utf16beIdBytes(samples[si].id))) keptSampleEntries.push(samples[si]);
+    }
+    var patterns = parsePatterns(bytes, info.secs.patt);
+    var keptPatternEntries = [];
+    for (var pi = 0; pi < patterns.length; pi++) {
+      if (bytesContains(descPayload, utf16beIdBytes(patterns[pi].id))) keptPatternEntries.push(patterns[pi]);
+    }
+
+    // 超大结果 + fsWrite 时边读样本边流式写盘，避免 400MB+ 输出在内存里复制好几份
+    if (opts.fsWrite && opts.fsWrite.fs && opts.fsWrite.path) {
+      var fsW = opts.fsWrite.fs;
+      var fdOut = fsW.openSync(opts.fsWrite.path, "w");
+      var writePos = 0;
+      function writeChunk(u8) {
+        if (!u8 || !u8.length) return;
+        var written = 0;
+        while (written < u8.length) {
+          var n = fsW.writeSync(fdOut, u8, written, u8.length - written, writePos);
+          if (!(n > 0)) throw new Error("写入临时画笔文件失败");
+          written += n;
+          writePos += n;
+        }
+      }
+      try {
+        writeChunk(bytes.subarray(0, 4));
+        if (keptSampleEntries.length) {
+          if (typeof opts.readSampleBlock !== "function") throw new Error("缺少样本读取器");
+          var sampTotal = 0;
+          for (var st = 0; st < keptSampleEntries.length; st++) sampTotal += keptSampleEntries[st].end - keptSampleEntries[st].start;
+          writeChunk(sectionHeader("samp", sampTotal));
+          for (var sw = 0; sw < keptSampleEntries.length; sw++) {
+            var se = keptSampleEntries[sw];
+            var sblk = opts.readSampleBlock(se);
+            if (!sblk || sblk.length !== se.end - se.start) throw new Error("样本数据读取不完整");
+            writeChunk(sblk);
+          }
+          var spad = (4 - (sampTotal % 4)) % 4;
+          if (spad) writeChunk(new Uint8Array(spad));
+        }
+        if (keptPatternEntries.length) {
+          var pattPartsW = [];
+          var pattTotal = 0;
+          for (var pw = 0; pw < keptPatternEntries.length; pw++) {
+            var pblk = bytes.subarray(keptPatternEntries[pw].start, keptPatternEntries[pw].end);
+            pattPartsW.push(pblk);
+            pattTotal += pblk.length;
+          }
+          writeChunk(sectionHeader("patt", pattTotal));
+          for (var pwr = 0; pwr < pattPartsW.length; pwr++) writeChunk(pattPartsW[pwr]);
+          var ppad = (4 - (pattTotal % 4)) % 4;
+          if (ppad) writeChunk(new Uint8Array(ppad));
+        }
+        writeChunk(sectionHeader("desc", descPayload.length));
+        writeChunk(descPayload);
+        var dpad = (4 - (descPayload.length % 4)) % 4;
+        if (dpad) writeChunk(new Uint8Array(dpad));
+        writeChunk(sectionHeader("phry", phryPayload.length));
+        writeChunk(phryPayload);
+        var hpad = (4 - (phryPayload.length % 4)) % 4;
+        if (hpad) writeChunk(new Uint8Array(hpad));
+      } finally {
+        try { fsW.closeSync(fdOut); } catch (eCloseW) {}
+      }
+      return {
+        bytes: null,
+        filePath: opts.fsWrite.path,
+        brushCount: brushOrder.length,
+        sampleCount: keptSampleEntries.length,
+        patternCount: keptPatternEntries.length,
+        groupName: displayName || ""
+      };
+    }
+
     var sampParts = [];
     var keptSamples = 0;
-    for (var si = 0; si < samples.length; si++) {
-      if (bytesContains(descPayload, utf16beIdBytes(samples[si].id))) {
-        sampParts.push(bytes.subarray(samples[si].start, samples[si].end));
+    for (var sk = 0; sk < keptSampleEntries.length; sk++) {
+      var sa = keptSampleEntries[sk];
+      var sblock = null;
+      if (typeof opts.readSampleBlock === "function") sblock = opts.readSampleBlock(sa);
+      else if (info.secs.samp) sblock = bytes.subarray(sa.start, sa.end);
+      if (sblock) {
+        sampParts.push(sblock);
         keptSamples++;
       }
     }
-    var patterns = parsePatterns(bytes, info.secs.patt);
     var pattParts = [];
     var keptPatterns = 0;
-    for (var pi = 0; pi < patterns.length; pi++) {
-      if (bytesContains(descPayload, utf16beIdBytes(patterns[pi].id))) {
-        pattParts.push(bytes.subarray(patterns[pi].start, patterns[pi].end));
-        keptPatterns++;
-      }
+    for (var pk = 0; pk < keptPatternEntries.length; pk++) {
+      pattParts.push(bytes.subarray(keptPatternEntries[pk].start, keptPatternEntries[pk].end));
+      keptPatterns++;
     }
 
     var outParts = [bytes.subarray(0, 4)];
@@ -554,12 +679,261 @@
       brushCount: brushOrder.length,
       sampleCount: keptSamples,
       patternCount: keptPatterns,
-      groupName: targetDisplayName
+      groupName: displayName || ""
     };
+  }
+
+  // 生成顶层直接放画笔、不带分组的 ABR（用于重建 Photoshop 里用户手动创建的一级分组）
+  function buildFlatAbr(input, opts) {
+    opts = opts || {};
+    var bytes = toBytes(input);
+    var info = parseSections(bytes);
+    var desc = parseDescSection(bytes, info.secs.desc);
+    var phry = parsePhrySection(bytes, info.secs.phry);
+    var tree = buildTree(bytes, phry.list);
+    if (tree.presetCount !== desc.list.items.length) {
+      throw new Error("画笔预设与分组数据数量不一致（" + desc.list.items.length + " / " + tree.presetCount + "）");
+    }
+    var allRaw = [];
+    function collect(node) {
+      for (var i = 0; i < node.entries.length; i++) {
+        var e = node.entries[i];
+        if (e.type === "brush") allRaw[e.index] = e.raw;
+        else collect(e.node);
+      }
+    }
+    for (var r = 0; r < tree.roots.length; r++) collect(tree.roots[r]);
+    var order = [];
+    if (opts.selectedIndices && opts.selectedIndices.length) {
+      var seen = {};
+      for (var si = 0; si < opts.selectedIndices.length; si++) {
+        var idx = parseInt(opts.selectedIndices[si], 10);
+        if (idx >= 0 && idx < desc.list.items.length && !seen[idx]) {
+          seen[idx] = true;
+          order.push(idx);
+        }
+      }
+    } else {
+      for (var ai = 0; ai < desc.list.items.length; ai++) order.push(ai);
+    }
+    if (!order.length) throw new Error("没有可导出的画笔");
+    var newHierarchy = [];
+    for (var oi = 0; oi < order.length; oi++) {
+      var raw = allRaw[order[oi]];
+      if (!raw) throw new Error("画笔预设层级数据缺失");
+      newHierarchy.push(raw);
+    }
+    return assembleAbr(bytes, info, desc, phry, newHierarchy, order, opts.displayName || "");
+  }
+
+  // 重建整个顶层分组（导入后文件名会成为最外层分组名，ABR 内部保留其子分组层级）
+  // 用于跨分组移动时保留任意层级的嵌套结构，可向指定目标分组追加画笔（包括同一顶层下的兄弟分组）
+  function buildTopRootAbr(input, topRootLabel, opts) {
+    opts = opts || {};
+    var bytes = toBytes(input);
+    var info = parseSections(bytes);
+    var desc = parseDescSection(bytes, info.secs.desc);
+    var phry = parsePhrySection(bytes, info.secs.phry);
+    var tree = buildTree(bytes, phry.list);
+    if (tree.presetCount !== desc.list.items.length) {
+      throw new Error("画笔预设与分组数据数量不一致（" + desc.list.items.length + " / " + tree.presetCount + "）");
+    }
+    assignPaths(tree.roots, "");
+    var topLabel = normLabel(topRootLabel);
+    var topNode = null;
+    for (var ri = 0; ri < tree.roots.length; ri++) {
+      if (normLabel(tree.roots[ri].pathLabel) === topLabel) { topNode = tree.roots[ri]; break; }
+    }
+    if (!topNode) throw new Error("未在该画笔数据中找到顶层分组「" + topLabel + "」");
+
+    var targetLabel = normLabel(opts.targetLabel || topRootLabel);
+    var targetNode = null;
+    (function findTarget(n) {
+      if (!targetNode && normLabel(n.pathLabel) === targetLabel) targetNode = n;
+      for (var i = 0; i < n.entries.length; i++) {
+        if (n.entries[i].type === "group") findTarget(n.entries[i].node);
+      }
+    })(topNode);
+    if (!targetNode) throw new Error("未在该画笔数据中找到分组「" + targetLabel + "」");
+
+    var allRaw = [];
+    (function collect(n) {
+      for (var i = 0; i < n.entries.length; i++) {
+        var e = n.entries[i];
+        if (e.type === "brush") allRaw[e.index] = e.raw;
+        else collect(e.node);
+      }
+    })(topNode);
+
+    var extras = [];
+    if (opts.extraIndices && opts.extraIndices.length) {
+      for (var xi = 0; xi < opts.extraIndices.length; xi++) {
+        var xidx = parseInt(opts.extraIndices[xi], 10);
+        if (xidx >= 0 && xidx < desc.list.items.length) extras.push(xidx);
+      }
+    }
+    var newHierarchy = [];
+    var brushOrder = [];
+    var extrasDone = false;
+    function pushBrush(idx) {
+      var raw = allRaw[idx];
+      if (!raw) throw new Error("画笔预设层级数据缺失");
+      newHierarchy.push(raw);
+      brushOrder.push(idx);
+    }
+    function pushExtrasIfNeeded(node) {
+      if (node !== targetNode || extrasDone) return;
+      extrasDone = true;
+      for (var i = 0; i < extras.length; i++) {
+        if (!allRaw[extras[i]]) {
+          var exRaw = collectBrushRaw(tree, extras[i]);
+          if (!exRaw) throw new Error("要追加的画笔数据缺失");
+          allRaw[extras[i]] = exRaw;
+        }
+        pushBrush(extras[i]);
+      }
+    }
+    function emitChildGroup(node) {
+      newHierarchy.push(node.grupRaw);
+      for (var i = 0; i < node.entries.length; i++) {
+        var e = node.entries[i];
+        if (e.type === "group") {
+          pushExtrasIfNeeded(node);
+          emitChildGroup(e.node);
+        } else {
+          pushBrush(e.index);
+        }
+      }
+      pushExtrasIfNeeded(node);
+      if (!node.groupEndRaw) throw new Error("分组层级数据不完整");
+      newHierarchy.push(node.groupEndRaw);
+    }
+    // 顶层分组本身由 Photoshop 用导入文件名自动生成，不能写进 hierarchy，否则会多套一层
+    for (var ti = 0; ti < topNode.entries.length; ti++) {
+      var te = topNode.entries[ti];
+      if (te.type === "group") {
+        pushExtrasIfNeeded(topNode);
+        emitChildGroup(te.node);
+      } else {
+        pushBrush(te.index);
+      }
+    }
+    pushExtrasIfNeeded(topNode);
+    if (!brushOrder.length) throw new Error("没有可导出的画笔");
+    return assembleAbr(bytes, info, desc, phry, newHierarchy, brushOrder, opts.displayName || topNode.name, {
+      sampleEntries: opts.sampleEntries,
+      readSampleBlock: opts.readSampleBlock,
+      fsWrite: opts.fsWrite
+    });
+  }
+
+  function collectBrushRaw(tree, wantedIndex) {
+    var found = null;
+    function walk(n) {
+      for (var i = 0; i < n.entries.length; i++) {
+        var e = n.entries[i];
+        if (e.type === "brush") {
+          if (e.index === wantedIndex) found = e.raw;
+        } else walk(e.node);
+      }
+    }
+    for (var r = 0; r < tree.roots.length; r++) walk(tree.roots[r]);
+    return found;
+  }
+
+  function descText(val, targetKey) {
+    if (!val || !val.items) return "";
+    for (var i = 0; i < val.items.length; i++) {
+      var it = val.items[i];
+      if (it.key === targetKey && typeof it.val === "string") return trimNul(it.val);
+      if (it.val && it.val.items) {
+        var inner = descText(it.val, targetKey);
+        if (inner) return inner;
+      }
+    }
+    return "";
+  }
+  function findGroupNode(roots, groupLabel, opts) {
+    assignPaths(roots, "");
+    var groups = collectGroups(roots);
+    var targetLabel = normLabel(groupLabel);
+    var target = null;
+    for (var i = 0; i < groups.length; i++) {
+      if (normLabel(groups[i].pathLabel) === targetLabel) { target = groups[i]; break; }
+    }
+    if (!target) {
+      var ord = parseInt(opts && opts.groupOrdinal, 10);
+      if (ord >= 0 && ord < groups.length) {
+        var cand = groups[ord];
+        if (!opts || opts.brushCount == null || cand.directBrushes === parseInt(opts.brushCount, 10)) target = cand;
+      }
+    }
+    return target;
+  }
+  // 返回某个分组里直接包含的画笔名称（按 ABR 里的顺序），用于校验当前 Brushes.psp 是否与 Photoshop 面板一致
+  function listGroupBrushNames(input, groupLabel, opts) {
+    var bytes = toBytes(input);
+    var info = parseSections(bytes);
+    var desc = parseDescSection(bytes, info.secs.desc);
+    var phry = parsePhrySection(bytes, info.secs.phry);
+    var tree = buildTree(bytes, phry.list);
+    var target = findGroupNode(tree.roots, groupLabel, opts);
+    if (!target) return [];
+    var names = [];
+    for (var i = 0; i < target.entries.length; i++) {
+      var e = target.entries[i];
+      if (e.type !== "brush") continue;
+      var item = desc.list.items[e.index];
+      names.push(item ? descText(item.val, "Nm  ") : "");
+    }
+    return names;
+  }
+  function getGroupBrushIndices(input, groupLabel, opts) {
+    var bytes = toBytes(input);
+    var info = parseSections(bytes);
+    var phry = parsePhrySection(bytes, info.secs.phry);
+    var tree = buildTree(bytes, phry.list);
+    var target = findGroupNode(tree.roots, groupLabel, opts);
+    if (!target) return [];
+    var out = [];
+    for (var i = 0; i < target.entries.length; i++) {
+      var e = target.entries[i];
+      if (e.type === "brush") out.push(e.index);
+    }
+    return out;
+  }
+  // 在 ABR 中按「分组 + 名称 + 同组内第几个」定位画笔预设索引（用于跨分组移动时取源画笔原始数据）
+  function findBrushIndex(input, groupLabel, name, occurrence, opts) {
+    var bytes = toBytes(input);
+    var info = parseSections(bytes);
+    var desc = parseDescSection(bytes, info.secs.desc);
+    var phry = parsePhrySection(bytes, info.secs.phry);
+    var tree = buildTree(bytes, phry.list);
+    var target = findGroupNode(tree.roots, groupLabel, opts);
+    if (!target) return -1;
+    var wantName = String(name == null ? "" : name);
+    var occ = Math.max(0, parseInt(occurrence, 10) || 0);
+    var seen = 0;
+    for (var i = 0; i < target.entries.length; i++) {
+      var e = target.entries[i];
+      if (e.type !== "brush") continue;
+      var item = desc.list.items[e.index];
+      var nm = item ? descText(item.val, "Nm  ") : "";
+      if (nm === wantName) {
+        if (seen === occ) return e.index;
+        seen++;
+      }
+    }
+    return -1;
   }
 
   return {
     buildGroupAbr: buildGroupAbr,
+    buildFlatAbr: buildFlatAbr,
+    buildTopRootAbr: buildTopRootAbr,
+    listGroupBrushNames: listGroupBrushNames,
+    getGroupBrushIndices: getGroupBrushIndices,
+    findBrushIndex: findBrushIndex,
     _parseSections: parseSections
   };
 });

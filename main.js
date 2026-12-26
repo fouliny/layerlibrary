@@ -16,9 +16,12 @@
      注意：这段自身不能依赖后面才定义的任何变量。 */
   window.addEventListener("error", function (ev) {
     try {
+      var msg = ev && ev.message ? ev.message : "未知脚本错误";
+      // Chromium 的 ResizeObserver loop 提示是浏览器自身告警，不代表脚本损坏；
+      // 不能据此弹「脚本异常」吓人，也不该遮住初始化遮罩。
+      if (/ResizeObserver loop/i.test(msg)) return;
       var ov = document.getElementById("initLoading");
       if (ov) ov.hidden = true;
-      var msg = ev && ev.message ? ev.message : "未知脚本错误";
       console.error("[MuMu助手] 启动脚本异常：", msg, ev && ev.filename, ev && ev.lineno);
       if (typeof window.__mumuFatalToast === "function") window.__mumuFatalToast(msg);
     } catch (e) { /* 兜底里再出错就只能放弃 */ }
@@ -49,17 +52,21 @@
   try {
     const _fs = require("fs");
     const _path = require("path");
-    let _cp = null;
+    let _cp = null, _zlib = null;
     try { _cp = require("child_process"); } catch (eCp) { _cp = null; }
+    try { _zlib = require("zlib"); } catch (eZl) { _zlib = null; }
     // 冒烟测试：确保不是空的 require 壳（部分环境 require 存在但不可用）
     if (_fs && typeof _fs.readdirSync === "function" && _path && typeof _path.join === "function") {
-      NODEIO = { fs: _fs, path: _path, cp: _cp };
+      NODEIO = { fs: _fs, path: _path, cp: _cp, zlib: _zlib };
     }
   } catch (e) {
     NODEIO = null;
   }
   // 素材扩展名（须与 hostscript 的 _pslIsAssetName 保持一致）
   const ASSET_EXT = [".psd", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"];
+  // PSD 与配套缩略图的时间戳命名允许 1~2ms 偏差（历史保存 PSD/PNG 分别取时间）；
+  // 仅接受邻近时间戳，避免以前“同前缀任意一张”把别的素材缩略图错配过来
+  const THUMB_PAIR_TOLERANCE_MS = 1000;
   function isAssetName(low) {
     if (low.charAt(0) === ".") return false;
     for (let i = 0; i < ASSET_EXT.length; i++) {
@@ -71,7 +78,7 @@
 
   /* ---------- 状态 ---------- */
   let state = { categories: [], items: [], trash: [] };
-  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", brushSaveDir: "", brushSharedPath: "", globalSearch: false, trashDays: 0 };
+  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", brushSaveDir: "", brushSharedPath: "", lutDir: "", globalSearch: false, trashDays: 0 };
   // 磁盘扫描索引：{ "C:/.../foo.psd": "1735000000000:12345", ... }  用于增量扫描
   // 只存指纹（mtime+size），不存其它元数据，体积很小（~50 字节/素材）
   let scanIndex = {};
@@ -247,6 +254,21 @@
     };
     state.items.forEach(fixPathKeys);
     state.trash.forEach(fixPathKeys);
+
+    // 错配缩略图修复：旧扫描在找不到精确时间戳时会退回“同前缀任意一张”，
+    // 把别的 PSD 的缩略图写进了 item.thumb。加载时清掉这类明显错配的引用，
+    // 首帧渲染/进入分类时会按 PSD 自身内嵌预览重新生成正确的配套缩略图。
+    const dropStalePsdThumb = (it) => {
+      if (!it || !it.thumb || !/\.psd$/i.test(String(it.file || ""))) return;
+      if (isNetPath(String(it.file || ""))) return;
+      if (psdThumbIsPlausible(it.file, it.thumb)) return;
+      console.warn("[MuMu助手] 清理错配缩略图引用:", it.file, "→", it.thumb);
+      delete it.thumb;
+      delete it._thumb;
+      dirty = true;
+    };
+    state.items.forEach(dropStalePsdThumb);
+    state.trash.forEach(dropStalePsdThumb);
 
     const seenItem = {};
     const _n0 = state.items.length, _t0 = state.trash.length;
@@ -562,7 +584,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "33.0.4";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "33.6.1";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -1425,14 +1447,27 @@
     if (!g || g.clientWidth <= 0) return;
     const cs = cardSize || Math.max(80, Math.min(260, Number(settings.cardSize) || 120));
     const cols = Math.max(1, Math.floor(g.clientWidth / cs));
-    g.style.gridTemplateColumns = "repeat(" + cols + ", 1fr)";
+    const nextCols = "repeat(" + cols + ", 1fr)";
+    // 只在列数实际变化时写样式，避免 ResizeObserver 回调里反复触发自身循环
+    if (g.style.gridTemplateColumns !== nextCols) g.style.gridTemplateColumns = nextCols;
   }
   // 面板尺寸变化时自动重算
   // ⚠ ResizeObserver 在 PS2020（Chromium 61）中不存在，必须做特性检测，
   //    否则此行抛 ReferenceError → 整个 IIFE 崩溃 → init() 不执行 →
   //    "正在扫描素材库" 覆盖层永远不消失（PS2020 下无限加载的根因）。
   if (typeof ResizeObserver !== "undefined") {
-    try { (new ResizeObserver(() => recalcCols())).observe($("#grid")); } catch (eRO) {}
+    try {
+      let _gridRORaf = 0;
+      const _gridRO = new ResizeObserver(() => {
+        if (_gridRORaf) return;
+        _gridRORaf = requestAnimationFrame(() => {
+          _gridRORaf = 0;
+          recalcCols();
+        });
+      });
+      const _gridEl = $("#grid");
+      if (_gridEl) _gridRO.observe(_gridEl);
+    } catch (eRO) {}
   } else {
     // 旧版 CEP 降级：监听 window resize 事件重算列数
     window.addEventListener("resize", () => recalcCols());
@@ -1651,6 +1686,26 @@
     return m ? dir + m[1] + "_t_" + m[2] + ".png" : stem + "_t.png";
   }
 
+  // 判断 item.thumb 是否确实可能是这个 PSD 的配套缩略图（只比命名，不读盘）：
+  //   X.psd ↔ X_t.png；X_<ts>.psd ↔ X_t_<ts±容差>.png
+  // 用于识别旧版本“同前缀任意一张”配对落下的错图，避免继续显示别人的缩略图。
+  function psdThumbIsPlausible(psdFile, thumbFile) {
+    const p = String(psdFile == null ? "" : psdFile).replace(/\\/g, "/");
+    const t = String(thumbFile == null ? "" : thumbFile).replace(/\\/g, "/");
+    if (!t) return true;
+    if (!/\.psd$/i.test(p) || !/\.png$/i.test(t)) return false;
+    const pi = p.lastIndexOf("/"), ti = t.lastIndexOf("/");
+    if (pi < 0 || ti < 0) return false;
+    if (p.slice(0, pi).toLowerCase() !== t.slice(0, ti).toLowerCase()) return false;
+    const pb = p.slice(pi + 1).replace(/\.psd$/i, "");
+    const tb = t.slice(ti + 1).replace(/\.png$/i, "");
+    if (tb.toLowerCase() === (pb + "_t").toLowerCase()) return true;
+    const pm = /^(.+)_(\d+)$/.exec(pb);
+    const tm = /^(.+)_t_(\d+)$/.exec(tb);
+    if (!pm || !tm || pm[1].toLowerCase() !== tm[1].toLowerCase()) return false;
+    return Math.abs(Number(pm[2]) - Number(tm[2])) <= THUMB_PAIR_TOLERANCE_MS;
+  }
+
   // 从 PSD 二进制里取内嵌缩略图；读不到返回 null（不是 PSD / 没内嵌 / 格式不认识）
   function readPsdEmbeddedThumb(file) {
     if (!NODEIO || !NODEIO.fs) return null;
@@ -1726,13 +1781,84 @@
     });
   }
 
-  // 用 Node 给一个 psd 补缩略图（成功返回 png 路径，失败返回 ""）
+  // PSD 头里的通道数 > 3（RGB + alpha / 透明通道）：内嵌预览 JPEG 会把透明区域合成成白色，
+  // 这种素材不能走 Node 内嵌预览补图/重建，必须交给 Photoshop 渲染透明底 PNG
+  function psdHasAlphaChannel(file) {
+    if (!NODEIO || !NODEIO.fs) return false;
+    try {
+      const fd = NODEIO.fs.openSync(file, "r");
+      const b = Buffer.alloc(26);
+      const n = NODEIO.fs.readSync(fd, b, 0, 26, 0);
+      NODEIO.fs.closeSync(fd);
+      if (n < 26 || b.toString("ascii", 0, 4) !== "8BPS") return false;
+      return b.readUInt16BE(12) > 3;
+    } catch (e) { return false; }
+  }
+
+  // 粗查 PNG 是否有透明像素：true=有透明，false=全不透明，null=读不了/格式不支持
+  // 只用于 v33.4.1 自动识别旧版用白底内嵌预览重建过的透明素材缩略图
+  function pngHasTransparency(file) {
+    if (!NODEIO || !NODEIO.fs || !NODEIO.zlib) return null;
+    try {
+      const b = NODEIO.fs.readFileSync(file);
+      if (b.length < 33 || b[0] !== 0x89 || b.toString("ascii", 1, 4) !== "PNG") return null;
+      const width = b.readUInt32BE(16), height = b.readUInt32BE(20);
+      const bitDepth = b[24], colorType = b[25];
+      if (bitDepth !== 8 || b[28] !== 0 || width <= 0 || height <= 0) return null;
+      const ch = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
+      if (!ch) return null;
+      let off = 8; const idat = [];
+      while (off + 8 <= b.length) {
+        const len = b.readUInt32BE(off);
+        const typ = b.toString("ascii", off + 4, off + 8);
+        if (typ === "IDAT") idat.push(b.subarray(off + 8, off + 8 + len));
+        if (typ === "IEND") break;
+        off += 12 + len;
+      }
+      if (!idat.length) return null;
+      const raw = NODEIO.zlib.inflateSync(Buffer.concat(idat));
+      const stride = width * ch;
+      if (raw.length < (stride + 1) * height) return null;
+      if (ch === 1 || ch === 3) return false;   // 无 alpha 通道 = 全不透明
+      let prev = Buffer.alloc(stride), cur = Buffer.alloc(stride), pos = 0;
+      for (let y = 0; y < height; y++) {
+        const ft = raw[pos++];
+        for (let x = 0; x < stride; x++) {
+          const v = raw[pos++];
+          const a = x >= ch ? cur[x - ch] : 0;
+          const bb = prev[x];
+          const c = x >= ch ? prev[x - ch] : 0;
+          let out;
+          if (ft === 0) out = v;
+          else if (ft === 1) out = (v + a) & 255;
+          else if (ft === 2) out = (v + bb) & 255;
+          else if (ft === 3) out = (v + ((a + bb) >> 1)) & 255;
+          else if (ft === 4) {
+            const p = a + bb - c;
+            const pa = Math.abs(p - a), pb = Math.abs(p - bb), pc = Math.abs(p - c);
+            out = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? bb : c)) & 255;
+          } else return null;
+          cur[x] = out;
+        }
+        const alphaOff = ch === 4 ? 3 : 1;   // RGBA / Gray+Alpha
+        for (let x = alphaOff; x < stride; x += ch) {
+          if (cur[x] < 250) return true;
+        }
+        const t = prev; prev = cur; cur = t;
+      }
+      return false;
+    } catch (e) { return null; }
+  }
+
+  // 用 Node 给不透明 PSD 补缩略图（成功返回 png 路径，失败返回 ""）
+  // 带透明通道的 PSD 直接返回 ""，由调用方回落 Photoshop 生成透明底 PNG
   function nodeEnsureThumb(it) {
     return new Promise((resolve) => {
       try {
         if (!NODEIO || !it.file || !/\.psd$/i.test(it.file)) return resolve("");
         const target = thumbPathFor(it.file);
         try { if (NODEIO.fs.existsSync(target)) return resolve(target); } catch (e0) {}
+        if (psdHasAlphaChannel(it.file)) return resolve("");
         const emb = readPsdEmbeddedThumb(it.file);
         if (!emb) return resolve("");
         bufToThumbPng(emb.buf, emb.mime).then((dataUrl) => {
@@ -1793,6 +1919,143 @@
       img.classList.remove("thumb-none");
       thumbBeginLoading(img);
       thumbLoad(img, u, it);
+    }
+  }
+
+  function dropQueuedThumbJobs(img) {
+    for (let i = _thumbQueue.length - 1; i >= 0; i--) {
+      if (_thumbQueue[i] && _thumbQueue[i].img === img) _thumbQueue.splice(i, 1);
+    }
+  }
+
+  // 把新的缩略图源立即刷到当前卡片上（跳过懒加载队列里的旧任务和旧缓存）
+  function applyThumbDom(it, src) {
+    if (!grid || !it || !src) return;
+    const img = grid.querySelector('.card[data-id="' + it.id + '"] .card-thumb');
+    if (!img) return;
+    dropQueuedThumbJobs(img);
+    if (img._thumbTimer) { clearTimeout(img._thumbTimer); img._thumbTimer = null; }
+    img._thumbItem = it;
+    img._thumbSrc = src;
+    img.dataset.src = src;
+    delete img.dataset.fb;
+    delete img.dataset.failed;
+    delete img.dataset.lastSrc;
+    delete img.dataset.queued;
+    img.dataset.retry = "";
+    img.classList.remove("thumb-none");
+    thumbLoad(img, src, it);
+  }
+
+  // 素材右键「重建缩略图」：强制让 Photoshop 重新渲染该 PSD 的真实外观（保留透明底），
+  // 不能用 PSD 内嵌 JPEG 预览（它会把透明区域合成成白底），覆盖旧图并清掉旧缓存
+  async function rebuildItemThumb(id) {
+    const it = state.items.find((i) => i.id === id);
+    if (!it || !it.file) { toast("素材不存在", true); return; }
+    if (MOCK) { toast("演示模式无需重建缩略图"); return; }
+
+    const isPsd = /\.psd$/i.test(it.file);
+    const sel = '.card[data-id="' + it.id + '"] .card-thumb';
+    const oldImg = grid ? grid.querySelector(sel) : null;
+    if (oldImg) thumbBeginLoading(oldImg);
+
+    let path = "", errMsg = "";
+    try {
+      if (isPsd) {
+        if (!await needHost()) errMsg = "PS 联动未就绪，请重开面板后重试";
+        else {
+          const r = await evalScript("PSL_EnsureThumb('" + esc(it.file) + "', true)");
+          const p = payload(r);
+          if (p && /\.png$/i.test(p)) path = p;
+        }
+        if (!path && !errMsg) errMsg = "PS 重建缩略图失败";
+      } else {
+        // 图片素材的缩略图就是原图本身，只需丢掉旧缓存重新加载
+        path = it.file;
+      }
+    } catch (e) {
+      errMsg = e && e.message ? e.message : String(e);
+    }
+
+    if (!path) {
+      if (oldImg) {
+        const back = thumbFor(it);
+        if (back) thumbLoad(oldImg, back, it); else thumbShowPlaceholder(oldImg);
+      }
+      toast("重建缩略图失败：" + (errMsg || "未知原因"), true);
+      return;
+    }
+
+    const normPath = _nrm(path);
+    if (isPsd) it.thumb = normPath;
+    delete it._thumb;
+    delete it._thumbFailed;
+    delete it._thumbQueued;
+    const fresh = NODEIO ? nodeFileDataUrl(isPsd ? normPath : (it.thumb || it.file)) : "";
+    if (fresh) _thumbData[it.id] = fresh; else delete _thumbData[it.id];
+    saveState();
+    scheduleIndexWrite();
+    applyThumbDom(it, fresh || (fileUrl(isPsd ? it.thumb : it.file) + (isPsd ? "?r=" + Date.now() : "")));
+    toast(isPsd ? "缩略图已重建" : "已刷新缩略图");
+  }
+
+  // 旧版 v33.4.0 的「重建缩略图」/自动补图用的是 PSD 白底内嵌预览，会把透明 PSD 的缩略图
+  // 弄成不透明白底。v33.4.1 启动后一次性找出这种图（带 alpha 通道的 PSD + 全不透明 PNG +
+  // 缩略图明显晚于 PSD 保存时间），交给 Photoshop 重新渲染透明底缩略图并覆盖。
+  function isOpaqueAlphaThumbToRepair(it) {
+    if (!NODEIO || !NODEIO.zlib || !it || !it.file || !it.thumb) return false;
+    if (!/\.psd$/i.test(it.file) || !/\.png$/i.test(it.thumb)) return false;
+    if (isNetPath(it.file)) return false;
+    if (!psdHasAlphaChannel(it.file)) return false;
+    let stP = null, stT = null;
+    try {
+      stP = NODEIO.fs.statSync(it.file);
+      stT = NODEIO.fs.statSync(it.thumb);
+    } catch (e) { return false; }
+    if (stT.mtimeMs - stP.mtimeMs <= 6 * 3600 * 1000) return false;
+    return pngHasTransparency(it.thumb) === false;
+  }
+
+  async function repairOpaqueAlphaThumbs() {
+    if (MOCK || !isCEP || !hostReady || !NODEIO || !NODEIO.zlib) return;
+    const flag = "psl.thumbAlphaFix.v3341";
+    try { if (localStorage.getItem(flag) === "1") return; } catch (e0) {}
+    const targets = state.items.filter(isOpaqueAlphaThumbToRepair);
+    if (!targets.length) {
+      try { localStorage.setItem(flag, "1"); } catch (e1) {}
+      return;
+    }
+    console.log("[MuMu助手] 修复透明底缩略图: " + targets.length + " 张");
+    let restored = 0, fail = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const it = targets[i];
+      try {
+        setSyncPill("修复透明缩略图 " + (i + 1) + "/" + targets.length + "…");
+        const r = await evalScript("PSL_EnsureThumb('" + esc(it.file) + "', true)");
+        const p = payload(r);
+        if (!p || !/\.png$/i.test(p)) throw new Error(String(p || "未返回缩略图路径"));
+        const norm = _nrm(p);
+        it.thumb = norm;
+        delete it._thumb;
+        delete it._thumbFailed;
+        delete it._thumbQueued;
+        const fresh = nodeFileDataUrl(norm);
+        if (fresh) _thumbData[it.id] = fresh; else delete _thumbData[it.id];
+        applyThumbDom(it, fresh || (fileUrl(norm) + "?r=" + Date.now()));
+        saveState();
+        scheduleIndexWrite();
+        // 只有确实渲染出透明像素才提示“恢复”；有些 PSD 本身画面就是不透明的
+        if (pngHasTransparency(norm) === true) restored++;
+      } catch (e) {
+        fail++;
+        console.warn("[MuMu助手] 透明缩略图修复失败:", it.file, e);
+      }
+      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 700));
+    }
+    try { setSyncPill(null); } catch (e2) {}
+    if (restored > 0) toast("已恢复 " + restored + " 张透明底缩略图");
+    if (fail === 0) {
+      try { localStorage.setItem(flag, "1"); } catch (e3) {}
     }
   }
 
@@ -2832,6 +3095,8 @@
       if (!e || !e.id) continue;
       // 索引里的路径可能是反斜杠（老版本写的）→ 统一成正斜杠，和扫描/state 对齐
       e.id = _nrm(e.id); e.file = _nrm(e.file); e.thumb = _nrm(e.thumb);
+      // 旧版本写进索引的错配缩略图引用不能带回来，交给首帧/扫描重新生成
+      const cleanThumb = (e.thumb && /\.psd$/i.test(e.file || "") && !psdThumbIsPlausible(e.file, e.thumb)) ? "" : e.thumb;
       if (exist.has(e.id)) continue;
       // 索引路径是写索引机器的绝对路径：换机/跨平台后必然失配，不能补全（否则出现
       // 点不开的幽灵素材），统一交给增量扫描按磁盘真相重建
@@ -2840,7 +3105,7 @@
       news.push({
         id: e.id, name: e.name || "未命名",
         categoryId: catOk ? e.cat : "uncat",
-        file: e.file, thumb: e.thumb, kind: e.kind || undefined,
+        file: e.file, thumb: cleanThumb || undefined, kind: e.kind || undefined,
         starred: e.star ? 1 : 0,
         order: e.order || e.createdAt || Date.now(),
         createdAt: e.createdAt || 0, size: e.size || 0
@@ -2852,12 +3117,13 @@
     for (const t of (idx.trash || [])) {
       if (!t || !t.id) continue;
       t.id = _nrm(t.id); t.file = _nrm(t.file); t.thumb = _nrm(t.thumb);
+      const cleanThumb = (t.thumb && /\.psd$/i.test(t.file || "") && !psdThumbIsPlausible(t.file, t.thumb)) ? "" : t.thumb;
       if (tExist.has(t.id)) continue;
       if (!isUnderRoot(t.file)) continue;   // 同 items：换机/跨平台的旧路径条目不补全
       tNews.push({
         id: t.id, name: t.name || "未命名",
         fromCatId: t.fromCatId, fromCatName: "",
-        file: t.file, thumb: t.thumb, kind: t.kind || undefined,
+        file: t.file, thumb: cleanThumb || undefined, kind: t.kind || undefined,
         starred: t.star ? 1 : 0,
         order: t.order || t.createdAt || Date.now(),
         createdAt: t.createdAt || 0, size: t.size || 0, deletedAt: t.deletedAt || 0
@@ -2885,6 +3151,8 @@
       // 切库后索引里的路径可能来自另一台机器/另一个盘符（如 Windows 写的库拷到 Mac），
       // 路径已失配 → 不补全，交给切库后的后台增量扫描按磁盘真相重建
       if (!isUnderRoot(e.file)) continue;
+      // 旧版本写进索引的错配缩略图引用不能带回来
+      const cleanThumb = (e.thumb && /\.psd$/i.test(e.file || "") && !psdThumbIsPlausible(e.file, e.thumb)) ? "" : e.thumb;
       // ⚠ 切库后分类 id 是重新生成的（c+时间戳），索引里的旧 cat id 必然失配；
       //   直接落 uncat 会把整个库的素材全变“未分类” → 按文件所在文件夹名反查分类
       //   （文件夹已在 syncCategoryFolders 阶段同步成面板分类）
@@ -2905,7 +3173,7 @@
       items.push({
         id: e.id, name: e.name || "未命名",
         categoryId: catId,
-        file: e.file, thumb: e.thumb, kind: e.kind || undefined,
+        file: e.file, thumb: cleanThumb || undefined, kind: e.kind || undefined,
         starred: e.star ? 1 : 0,
         order: e.order || e.createdAt || Date.now(),
         createdAt: e.createdAt || 0, size: e.size || 0
@@ -2916,10 +3184,11 @@
       if (!t || !t.id) continue;
       t.id = _nrm(t.id); t.file = _nrm(t.file); t.thumb = _nrm(t.thumb);
       if (!isUnderRoot(t.file)) continue;   // 同 items：跨机器/盘符的旧路径条目不补全
+      const cleanThumb = (t.thumb && /\.psd$/i.test(t.file || "") && !psdThumbIsPlausible(t.file, t.thumb)) ? "" : t.thumb;
       trash.push({
         id: t.id, name: t.name || "未命名",
         fromCatId: t.fromCatId, fromCatName: "",
-        file: t.file, thumb: t.thumb, kind: t.kind || undefined,
+        file: t.file, thumb: cleanThumb || undefined, kind: t.kind || undefined,
         starred: t.star ? 1 : 0,
         order: t.order || t.createdAt || Date.now(),
         createdAt: t.createdAt || 0, size: t.size || 0, deletedAt: t.deletedAt || 0
@@ -3033,6 +3302,7 @@
     if (act === "insert") insertItem(state.items.find((i) => i.id === id));
     else if (act === "insertBehind") insertBehindSubject(state.items.find((i) => i.id === id));
     else if (act === "rename") renameItem(id);
+    else if (act === "rebuildThumb") rebuildItemThumb(id);
     else if (act === "delete") deleteItem(id);
     else if (act === "restore") restoreItem(id);
     else if (act === "purge") purgeItem(id);
@@ -3508,7 +3778,8 @@
       }
       return false;
     };
-    // 给 psd 找配套缩略图：优先时间戳完全一致，否则同前缀任意一张
+    // 给 psd 找配套缩略图：优先时间戳完全一致；历史保存的 PSD/PNG 时间戳可能差 1~2ms，
+    // 仅接受容差内的最近一张，绝不拿同前缀其他素材的缩略图凑数
     const findThumb = (base) => {
       const a = (base + "_t.png").toLowerCase();
       if (nameSet.has(a)) return dir + "/" + base + "_t.png";
@@ -3518,7 +3789,13 @@
       if (!map || !map.size) return "";
       const exact = map.get(m[2]);
       if (exact) return dir + "/" + exact;
-      return dir + "/" + map.values().next().value;
+      const targetTs = Number(m[2]);
+      let best = "", bestDiff = Infinity;
+      map.forEach((nm, ts) => {
+        const diff = Math.abs(Number(ts) - targetTs);
+        if (diff <= THUMB_PAIR_TOLERANCE_MS && diff < bestDiff) { bestDiff = diff; best = nm; }
+      });
+      return best ? dir + "/" + best : "";
     };
 
     for (const nm of names) {
@@ -4217,6 +4494,8 @@
   const setSizeVal = $("#setSizeVal");
   const setTrashDays = $("#setTrashDays");
   const trashSizeText = $("#trashSizeText");
+  const cleanResidue = $("#cleanResidue");
+  const cleanResidueHint = $("#cleanResidueHint");
   const themeGrid = $("#themeGrid");
   let setRemote = $("#setRemote"); // 同上：远程路径里常有中文目录名
   const remoteCheck = $("#remoteCheck");
@@ -4252,9 +4531,159 @@
       for (const t of state.trash) bytes += Number(t.size) || 0;
       trashSizeText.textContent = "回收站当前 " + state.trash.length + " 项 · " + fmtSize(bytes);
     }
+    refreshResidueHint();
     setMask.hidden = false;
   }
   function closeSettings() { setMask.hidden = true; }
+
+  /* ---------- 素材库残留清理（设置面板「清理残留」） ----------
+     只清理 app 自己产生、且扫描时根本用不上的碎片：
+       1) 同目录存在同前缀 PSD，但按扫描配对规则没有被任何 PSD 选中的 _t_<数字>.png
+          （重复缩略图 / 错配残留）
+       2) 没有同目录对应 PSD 的 .meta.json
+     不会动 PSD、图片素材、正常缩略图、.mu_index.json，也不删被 state 引用的缩略图。 */
+  function collectResidueFiles() {
+    if (!NODEIO || !NODEIO.fs) return { files: [], bytes: 0, error: "当前环境不支持读取素材目录" };
+    const root = assetRoot();
+    if (!root) return { files: [], bytes: 0, error: "请先设置素材保存位置" };
+    const fs = NODEIO.fs;
+    const out = [];
+    const protectedThumbs = new Set();
+    const addProtected = (arr) => {
+      for (const it of (arr || [])) {
+        if (it && it.thumb) protectedThumbs.add(_nrm(it.thumb).toLowerCase());
+      }
+    };
+    addProtected(state.items);
+    addProtected(state.trash);
+    let rootEntries = [];
+    try { rootEntries = nodeEntries(root); }
+    catch (e) { return { files: [], bytes: 0, error: "读取素材目录失败：" + (e && e.message ? e.message : e) }; }
+    for (const de of rootEntries) {
+      if (!de || !de.isDirectory() || !de.name || de.name.charAt(0) === ".") continue;
+      const dir = _nrm(root + "/" + de.name);
+      let entries = [];
+      try { entries = nodeEntries(dir); } catch (e2) { continue; }
+      const nameSet = new Set();
+      const psds = [], pngs = [], metas = [];
+      const thumbPrefix = new Map();   // 前缀小写 → Map(时间戳 → 文件名)，保持目录枚举顺序与扫描一致
+      const psdPrefix = new Map();     // 前缀小写 → true（用于判断 _t_数字.png 是否属于配套缩略图）
+      for (const f of entries) {
+        if (!f || !f.isFile()) continue;
+        const nm = f.name || "";
+        if (!nm || nm.charAt(0) === ".") continue;
+        const low = nm.toLowerCase();
+        nameSet.add(low);
+        if (low.lastIndexOf(".psd") === low.length - 4) {
+          const stem = nm.slice(0, -4);
+          psds.push(stem);
+          const m = /^(.+)_(\d+)$/.exec(stem);
+          if (m) psdPrefix.set(m[1].toLowerCase(), true);
+        } else if (low.lastIndexOf(".png") === low.length - 4) {
+          pngs.push(nm);
+          const m = /^(.+)_t_(\d+)$/.exec(nm.slice(0, -4));
+          if (m) {
+            const k = (m[1] + "_t_").toLowerCase();
+            if (!thumbPrefix.has(k)) thumbPrefix.set(k, new Map());
+            thumbPrefix.get(k).set(m[2], nm);
+          }
+        } else if (low.lastIndexOf(".meta.json") === low.length - 10) {
+          metas.push(nm);
+        }
+      }
+      // 按 nodeScanCategory 的 findThumb 规则算出每个 PSD 实际会用的那张缩略图
+      const usedThumbs = new Set();
+      for (const base of psds) {
+        const aLow = (base + "_t.png").toLowerCase();
+        if (nameSet.has(aLow)) { usedThumbs.add((dir + "/" + aLow).toLowerCase()); continue; }
+        const m = /^(.+)_(\d+)$/.exec(base);
+        if (!m) continue;
+        const map = thumbPrefix.get((m[1] + "_t_").toLowerCase());
+        if (!map || !map.size) continue;
+        let chosen = map.get(m[2]);
+        if (!chosen) {
+          const targetTs = Number(m[2]);
+          let best = "", bestDiff = Infinity;
+          map.forEach((nm, ts) => {
+            const diff = Math.abs(Number(ts) - targetTs);
+            if (diff <= THUMB_PAIR_TOLERANCE_MS && diff < bestDiff) { bestDiff = diff; best = nm; }
+          });
+          chosen = best;
+        }
+        if (chosen) usedThumbs.add((dir + "/" + chosen).toLowerCase());
+      }
+      for (const nm of pngs) {
+        const m = /^(.+)_t_(\d+)$/.exec(nm.slice(0, -4));
+        if (!m) continue;
+        if (!psdPrefix.has(m[1].toLowerCase())) continue;   // 无同前缀 PSD：扫描会当普通图片素材，不能删
+        const full = dir + "/" + nm;
+        const lowFull = full.toLowerCase();
+        if (usedThumbs.has(lowFull) || protectedThumbs.has(lowFull)) continue;
+        let size = 0;
+        try { size = fs.statSync(full).size || 0; } catch (e3) {}
+        out.push({ path: full, rel: de.name + "/" + nm, size: size, kind: "thumb" });
+      }
+      for (const nm of metas) {
+        const base = nm.slice(0, -10);
+        if (nameSet.has((base + ".psd").toLowerCase())) continue;
+        const full = dir + "/" + nm;
+        let size = 0;
+        try { size = fs.statSync(full).size || 0; } catch (e4) {}
+        out.push({ path: full, rel: de.name + "/" + nm, size: size, kind: "meta" });
+      }
+    }
+    let bytes = 0;
+    for (const f of out) bytes += Number(f.size) || 0;
+    return { files: out, bytes: bytes };
+  }
+
+  function refreshResidueHint() {
+    if (!cleanResidueHint) return;
+    if (MOCK) { cleanResidueHint.textContent = "演示模式不支持清理残留"; return; }
+    if (!NODEIO || !NODEIO.fs) { cleanResidueHint.textContent = "当前环境不支持自动清理残留"; return; }
+    if (!settings.assetDir) { cleanResidueHint.textContent = "请先设置素材保存位置"; return; }
+    const res = collectResidueFiles();
+    if (res.error) { cleanResidueHint.textContent = res.error; return; }
+    if (!res.files.length) { cleanResidueHint.textContent = "未发现残留文件"; return; }
+    cleanResidueHint.textContent = "发现 " + res.files.length + " 个残留文件（" + fmtSize(res.bytes) + "），点击清理";
+  }
+
+  if (cleanResidue) {
+    cleanResidue.addEventListener("click", async () => {
+      if (MOCK) { toast("演示模式无法清理残留"); return; }
+      if (!NODEIO || !NODEIO.fs) { toast("当前环境不支持自动清理，请重开面板重试", true); return; }
+      if (!settings.assetDir) { toast("请先设置素材保存位置", true); return; }
+      const res = collectResidueFiles();
+      if (res.error) { toast(res.error, true); return; }
+      if (!res.files.length) { toast("没有发现残留文件"); refreshResidueHint(); return; }
+      const ok = await askConfirm("清理残留文件",
+        "发现 " + res.files.length + " 个无用碎片文件（" + fmtSize(res.bytes) + "），包括未使用的旧缩略图和没有对应 PSD 的 meta 文件。只会删除这些残留，不会动 PSD 和图片素材，确认清理？");
+      if (!ok) return;
+      const oldText = cleanResidue.textContent;
+      cleanResidue.disabled = true;
+      cleanResidue.textContent = "清理中…";
+      let deleted = 0, failed = 0, freed = 0;
+      try {
+        for (const f of res.files) {
+          try {
+            NODEIO.fs.unlinkSync(f.path);
+            deleted++;
+            freed += Number(f.size) || 0;
+          } catch (eDel) {
+            failed++;
+            console.warn("[MuMu助手] 删除残留文件失败:", f.path, eDel);
+          }
+        }
+        refreshResidueHint();
+        if (failed > 0) toast("已清理 " + deleted + " 个残留文件（" + fmtSize(freed) + "），另有 " + failed + " 个删除失败", true);
+        else toast("已清理 " + deleted + " 个残留文件，释放 " + fmtSize(freed));
+        console.log("[MuMu助手] 清理残留文件: 删除=" + deleted + " 失败=" + failed + " 释放=" + freed + " bytes");
+      } finally {
+        cleanResidue.disabled = false;
+        cleanResidue.textContent = oldText;
+      }
+    });
+  }
 
   function openGlobalSettings() {
     const verEl = $("#verText");
@@ -4807,8 +5236,14 @@
           const map = thumbPrefix[(m2[1] + "_t_").toLowerCase()];
           if (!map) return "";
           if (map[m2[2]]) return map[m2[2]];
+          const targetTs = Number(m2[2]);
+          let best = "", bestDiff = Infinity;
           const ks = Object.keys(map);
-          return ks.length ? map[ks[0]] : "";
+          for (let ki = 0; ki < ks.length; ki++) {
+            const diff = Math.abs(Number(ks[ki]) - targetTs);
+            if (diff <= THUMB_PAIR_TOLERANCE_MS && diff < bestDiff) { bestDiff = diff; best = map[ks[ki]]; }
+          }
+          return best;
         };
         for (const nm of names) {
           const low = nm.toLowerCase();
@@ -6092,7 +6527,11 @@
           } catch (ePC) { console.warn("[MuMu助手] purgeOldTrash:", ePC); }
         }
         // 32.3.0：不再打开就开扫。先让面板可点，用户首次交互或最多 2 秒后再跑
-        whenIdle(() => { runBackgroundSync({ silent: false }); }, 2000);
+        whenIdle(async () => {
+          try { await runBackgroundSync({ silent: false }); } catch (eSync) {}
+          // v33.4.1 一次性修复：把旧版用白底内嵌预览重建过的透明 PSD 缩略图重新用 PS 渲染
+          try { await repairOpaqueAlphaThumbs(); } catch (eRep) { console.warn("[MuMu助手] repairOpaqueAlphaThumbs:", eRep); }
+        }, 2000);
       }
     }, 60);
   }

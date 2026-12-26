@@ -233,6 +233,83 @@ body.mode-brush #app > .footer { display: none !important; }
 }
 .brush-card.active .brush-name { color: var(--accent-h); }
 
+/* 查重命中：重复画笔卡片整张变红并显示「重复」角标 */
+.brush-card.duplicate {
+  border-color: #e5484d;
+  background: rgba(229, 72, 77, .12);
+  box-shadow: inset 0 0 0 1px rgba(229, 72, 77, .75), 0 0 0 1px rgba(229, 72, 77, .25);
+}
+.brush-card.duplicate:hover {
+  border-color: #ff6b6f;
+  background: rgba(229, 72, 77, .18);
+}
+.brush-card.duplicate .brush-name { color: #ff9a9d; }
+.brush-dup-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 4;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .35);
+}
+
+/* 多选：卡片左上角出现勾选框，选中卡片用强调色边框 + 勾；共享画笔只读不可选 */
+.brush-check {
+  display: none;
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 255, 255, .78);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, .38);
+  z-index: 6;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .35);
+}
+.brush-grid.multi-select .brush-card .brush-check { display: block; }
+.brush-grid.multi-select .brush-card,
+.brush-grid.multi-select .brush-card[draggable="true"] { cursor: pointer; -webkit-user-select: none; user-select: none; }
+.brush-grid.multi-select .brush-card.multi-readonly,
+.brush-grid.multi-select .brush-card.multi-readonly[draggable="true"] { opacity: .45; cursor: not-allowed; }
+.brush-card.selected {
+  border-color: var(--accent);
+  background: rgba(45, 140, 240, .16);
+  box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-soft);
+}
+.brush-card.selected .brush-check { background: var(--accent); border-color: var(--accent); }
+.brush-card.selected:hover {
+  border-color: var(--accent);
+  background: rgba(45, 140, 240, .20);
+}
+.brush-card.selected .brush-check::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 5px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+/* 画笔卡片拖到左侧分组：目标分组高亮 */
+.brush-group-item.drop-target {
+  background: rgba(45, 140, 240, .20) !important;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.brush-group-item.drop-target .dd-name { color: var(--accent-h); }
+
 .brush-status {
   flex: 0 0 auto;
   padding: 14px 6px 16px;
@@ -287,7 +364,84 @@ body.mode-brush #app > .footer { display: none !important; }
   white-space: nowrap;
 }
 .brush-import-btn svg { flex: 0 0 auto; margin-right: 4px; }
-.brush-import-btn:disabled { opacity: .5; cursor: default; }
+.brush-import-btn:disabled,
+.brush-dedup-btn:disabled { opacity: .5; cursor: default; }
+.brush-dedup-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  margin-left: 6px;
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.brush-dedup-btn.active {
+  border-color: var(--danger);
+  color: #fff;
+  background: rgba(229, 72, 77, .28);
+  /* 不用 1px 外扩 box-shadow：CEP 旧内核在「取消查重」切回普通状态时可能残留 1px 红边 */
+  box-shadow: none;
+}
+/* 多选 / 查重按钮放在画笔库标题行右侧，避免被底部 toast 遮住或窄面板里看不到 */
+.content-head .brush-multi-btn,
+.content-head .brush-dedup-btn {
+  margin-left: auto;
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 600;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.content-head .brush-multi-btn + .brush-dedup-btn { margin-left: 0; }
+.no-flex-gap .content-head .brush-multi-btn + .brush-dedup-btn { margin-left: 8px; }
+.content-head .brush-multi-btn.active {
+  border-color: var(--accent);
+  color: #fff;
+  background: rgba(45, 140, 240, .30);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.content-head .brush-multi-btn:disabled { opacity: .5; cursor: default; }
+.content-head .brush-dedup-btn + .module-settings-btn { margin-left: 0; }
+.no-flex-gap .content-head .brush-dedup-btn + .module-settings-btn { margin-left: 8px; }
+
+/* 多选操作条：显示已选数量、全选当前列表、删除所选、退出多选 */
+.brush-multi-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.brush-multi-count {
+  margin-right: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.brush-multi-actions { display: flex; flex-wrap: wrap; align-items: center; }
+.brush-multi-actions > * + * { margin-left: 6px; }
+.brush-multi-actions .btn-flat.sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.brush-multi-del-btn {
+  background: rgba(229, 72, 77, .16);
+  border-color: rgba(229, 72, 77, .75);
+  color: #ff9a9d;
+}
+.brush-multi-del-btn:hover:not(:disabled) { background: rgba(229, 72, 77, .30); color: #fff; }
+.brush-multi-del-btn:disabled { opacity: .45; cursor: default; }
 .brush-size-row {
   flex: 1 1 auto;
   min-width: 0;

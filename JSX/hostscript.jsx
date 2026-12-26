@@ -20,7 +20,7 @@ var _PSL_INDEX_NAME = ".mu_index.json";
 // 脚本版本号：每次改动 hostscript 后 +1。
 // 面板启动时用它检测 PS 内存里是否还是旧版脚本：ExtendScript 全局在 PS 运行期间
 // 一直保留，旧函数不会自动更新 —— 不重加载新函数就不存在 → 扫描静默失败（只显分类不显素材）
-var PSL_SCRIPT_VERSION = "33.0.4";
+var PSL_SCRIPT_VERSION = "33.6.1";
 function PSL_Version() {
     return "OK:" + PSL_SCRIPT_VERSION;
 }
@@ -245,6 +245,93 @@ function PSL_DeleteBrushGroup(groupPath) {
         return "OK:" + foundName;
     } catch (e) {
         return "ERR:删除画笔分组失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 删除 Photoshop 里指定展平索引的单支画笔（Action Manager delete，按全树索引定位）
+// 注意：事件必须是 charIDToTypeID("Dlt ")；不能用 stringIDToTypeID("Dlt ")（会被解析成未知命令），
+// 否则 PS 会报「发生了常规 Photoshop 错误…命令当前不可用」。
+function _pslDeleteBrushByIndex(idx) {
+    var d = new ActionDescriptor();
+    var r = new ActionReference();
+    r.putIndex(stringIDToTypeID("brush"), idx);
+    d.putReference(charIDToTypeID("null"), r);
+    executeAction(charIDToTypeID("Dlt "), d, DialogModes.NO);
+}
+
+// 删除 Photoshop 里单支画笔（按全树展平索引）
+// 面板侧必须先做二次确认再调用；此操作直接作用于 PS，无法撤销。
+function PSL_DeleteBrush(index, expectedPath) {
+    try {
+        var idx = parseInt(index, 10);
+        if (!(idx > 0)) return "ERR:无效的画笔索引";
+        var tree = _pslBrushTree();
+        if (idx > tree.length) return "ERR:画笔索引超出范围";
+        var node = tree[idx - 1];
+        if (!node || node.set) return "ERR:该索引不是单支画笔";
+        if (expectedPath && String(node.path) !== String(expectedPath)) {
+            return "ERR:画笔位置已变化，请刷新画笔列表后重试";
+        }
+        _pslDeleteBrushByIndex(idx);
+        _pslBrushCacheInvalidate();
+        return "OK:" + node.name;
+    } catch (e) {
+        return "ERR:删除画笔失败：" + (e && e.message ? e.message : e);
+    }
+}
+
+// 批量删除 Photoshop 画笔（查重后一次删除多支重复画笔）
+// items: [{i: 展平索引, path: 完整路径}, ...]；面板侧必须先二次确认再调用。
+// 一次读取画笔树，从大到小按索引删除（避免前面的删除导致后面的索引偏移），返回 "OK:删除数:失败数:首个错误"
+function PSL_DeleteBrushes(items) {
+    var changed = false;
+    try {
+        if (!items || !items.length) return "ERR:没有要删除的画笔";
+        var tree = _pslBrushTree(true);
+        var valid = [];
+        var failed = 0;
+        var firstErr = "";
+        for (var a = 0; a < items.length; a++) {
+            var one = items[a] || {};
+            var idx = parseInt(one.i, 10);
+            var exp = String(one.path == null ? "" : one.path);
+            if (!(idx > 0) || idx > tree.length) {
+                failed++;
+                if (!firstErr) firstErr = "画笔索引超出范围";
+                continue;
+            }
+            var node = tree[idx - 1];
+            if (!node || node.set) {
+                failed++;
+                if (!firstErr) firstErr = "该索引不是单支画笔";
+                continue;
+            }
+            if (exp && String(node.path) !== exp) {
+                failed++;
+                if (!firstErr) firstErr = "画笔位置已变化，请刷新画笔列表后重试";
+                continue;
+            }
+            valid.push({ i: idx, path: node.path });
+        }
+        valid.sort(function (x, y) { return y.i - x.i; });
+        var deleted = 0;
+        for (var k = 0; k < valid.length; k++) {
+            try {
+                _pslDeleteBrushByIndex(valid[k].i);
+                deleted++;
+                changed = true;
+                _pslBrushCacheInvalidate();
+            } catch (eDel) {
+                failed++;
+                if (!firstErr) firstErr = (eDel && eDel.message) ? eDel.message : String(eDel);
+            }
+        }
+        if (changed) _pslBrushCacheInvalidate();
+        if (deleted === 0) return "ERR:" + (firstErr || "没有删除任何画笔");
+        return "OK:" + deleted + ":" + failed + ":" + (firstErr || "");
+    } catch (e) {
+        if (changed) _pslBrushCacheInvalidate();
+        return "ERR:删除重复画笔失败：" + (e && e.message ? e.message : e);
     }
 }
 
@@ -487,6 +574,21 @@ function _pslUniqueFile(folder, base, ext) {
         n++;
     }
     return f;
+}
+
+// 保存素材时 PSD（X_<ts>.psd）与缩略图（X_t_<ts>.png）必须共用同一个时间戳：
+// 旧写法各调一次 _pslUniqueFile，跨毫秒时 PSD 与 PNG 时间戳差 1~2ms，
+// 扫描按精确时间戳找不到就会错配成同前缀别的素材的缩略图。
+function _pslUniquePair(folder, base) {
+    var stamp = new Date().getTime();
+    var psd = new File(folder.fsName + "/" + base + "_" + stamp + ".psd");
+    var png = new File(folder.fsName + "/" + base + "_t_" + stamp + ".png");
+    while (psd.exists || png.exists) {
+        stamp++;
+        psd = new File(folder.fsName + "/" + base + "_" + stamp + ".psd");
+        png = new File(folder.fsName + "/" + base + "_t_" + stamp + ".png");
+    }
+    return { psd: psd, png: png };
 }
 
 // ------------------------------------------------------------
@@ -1234,8 +1336,10 @@ function _pslIsThumbOfPsd(folderFs, pngName) {
 }
 
 // 给 psd 素材找配套预览缩略图（与 _pslIsThumbOfPsd 配对规则一致）：
-//   规则 A：base_t.png ；规则 B：psd = X_<ts>.psd → 找 X_t_<ts>.png（时间戳相同优先，否则任意 X_t_<数字>.png）
-// 都没有返回 null（psd 照常入库，面板用占位图）
+//   规则 A：base_t.png ；规则 B：psd = X_<ts>.psd → 找 X_t_<ts>.png
+// 历史 PSD/PNG 时间戳可能差 1~2ms：只接受容差内最近的一张，绝不退回“同前缀任意一张”
+// 都没有返回 null（psd 照常入库，面板用占位图/自动补图）
+var _PSL_THUMB_PAIR_TOLERANCE_MS = 1000;
 function _pslFindThumb(folderFs, base) {
     // 规则 A：base_t.png
     var t1 = new File(folderFs + "/" + base + "_t.png");
@@ -1244,10 +1348,11 @@ function _pslFindThumb(folderFs, base) {
     var m = /^(.+)_(\d+)$/.exec(base);
     if (!m) return null;
     var pre = m[1] + "_t_";
+    var targetTs = Number(m[2]);
     var fold = new Folder(folderFs);
     if (!fold.exists) return null;
     var fs = fold.getFiles();
-    var fallback = null;
+    var best = null, bestDiff = -1;
     for (var k = 0; k < fs.length; k++) {
         var tf = fs[k];
         if (tf instanceof Folder) continue;
@@ -1257,11 +1362,16 @@ function _pslFindThumb(folderFs, base) {
             tn.substring(0, pre.length) === pre &&
             tn.toLowerCase().lastIndexOf(".png") === tn.length - 4 &&
             /^\d+$/.test(tn.substring(pre.length, tn.length - 4))) {
-            if (tn.substring(pre.length, tn.length - 4) === m[2]) return tf;   // 时间戳一致：最准
-            if (!fallback) fallback = tf;
+            var tsTxt = tn.substring(pre.length, tn.length - 4);
+            if (tsTxt === m[2]) return tf;   // 时间戳一致：最准
+            var diff = Math.abs(Number(tsTxt) - targetTs);
+            if (diff <= _PSL_THUMB_PAIR_TOLERANCE_MS && (best === null || diff < bestDiff)) {
+                best = tf;
+                bestDiff = diff;
+            }
         }
     }
-    return fallback;
+    return best;
 }
 
 // ------------------------------------------------------------
@@ -1330,8 +1440,17 @@ function _pslFindThumbIdx(idx, base) {
     var map = idx.thumbPrefix[(m[1] + "_t_").toLowerCase()];
     if (!map) return "";
     if (map[m[2]]) return map[m[2]];          // 时间戳一致：最准
-    for (var k in map) { if (map.hasOwnProperty(k)) return map[k]; }   // 任意同前缀
-    return "";
+    var targetTs = Number(m[2]);
+    var best = "", bestDiff = -1;
+    for (var k in map) {
+        if (!map.hasOwnProperty(k)) continue;
+        var diff = Math.abs(Number(k) - targetTs);
+        if (diff <= _PSL_THUMB_PAIR_TOLERANCE_MS && (best === "" || diff < bestDiff)) {
+            best = map[k];
+            bestDiff = diff;
+        }
+    }
+    return best;
 }
 
 // 判断文件名是否是可入库的素材（psd 或常见图片格式）
@@ -1772,8 +1891,9 @@ function PSL_CaptureLayer(dir, nameOverride) {
 
         var layerName = _pslTrimStr(nameOverride) || layer.name || "图层";
         var base = "L_" + _pslSafeName(layerName);
-        var psdFile = _pslUniqueFile(folder, base, ".psd");
-        var pngFile = _pslUniqueFile(folder, base + "_t", ".png");
+        var pair = _pslUniquePair(folder, base);
+        var psdFile = pair.psd;
+        var pngFile = pair.png;
 
         // 透明临时文档（同源尺寸）
         temp = app.documents.add(
@@ -1928,8 +2048,9 @@ function PSL_CaptureSelected(dir, nameOverride) {
         var displayName = override || dispNames.join("、");
 
         var base = "L_" + _pslSafeName(fileName);
-        var psdFile = _pslUniqueFile(folder, base, ".psd");
-        var pngFile = _pslUniqueFile(folder, base + "_t", ".png");
+        var pair = _pslUniquePair(folder, base);
+        var psdFile = pair.psd;
+        var pngFile = pair.png;
 
         temp = app.documents.add(
             srcDoc.width, srcDoc.height, srcDoc.resolution,
@@ -2728,24 +2849,35 @@ function PSL_DeleteAsset(p, thumb) {
 // 给存量 psd 素材补生成配套缩略图 _t.png（老素材 / 远程同步缺缩略图时后台调用）：
 //   打开 psd → 临时副本合并可见 → 透明裁剪 → 缩到 120px → 存配套 _t.png → 关闭不保存
 //   命名与 _pslFindThumb 一致（规则 A：X.psd→X_t.png；规则 B：X_<ts>.psd→X_t_<ts>.png）
-// 已有缩略图直接返回 "OK:pngPath"；任何失败返回 "ERR:..."
+//   默认已有缩略图直接返回 "OK:pngPath"；force=true（右键「重建缩略图」）时强制覆盖重做
 // 窗口最小化 + 无弹窗执行，尽量不打扰用户当前画布；结束后恢复原活动文档
+// 如果该 PSD 本来就在 PS 里打开着：直接用它生成，绝不关闭用户正在编辑的文档
 // ------------------------------------------------------------
-function PSL_EnsureThumb(fsPath) {
+function PSL_EnsureThumb(fsPath, force) {
     var savedUnits = null, prevDlg = null, prevDoc = null, doc = null, temp = null;
+    var docWasOpen = false;
     try {
         var f = new File(_pslNorm(fsPath));
         if (!f.exists) return "ERR:文件不存在";
         var stem = f.fsName.replace(/\.psd$/i, "");
         var mB = /^(.+)_(\d+)$/.exec(stem);
         var pngPath = (mB ? mB[1] + "_t_" + mB[2] : stem + "_t") + ".png";
-        if (new File(pngPath).exists) return "OK:" + pngPath;
+        if (!force && new File(pngPath).exists) return "OK:" + pngPath;
         savedUnits = app.preferences.rulerUnits;
         prevDlg = app.displayDialogs;
         try { prevDoc = app.activeDocument; } catch (ePd) { prevDoc = null; }
         app.preferences.rulerUnits = Units.PIXELS;
         app.displayDialogs = DialogModes.NO;
-        doc = app.open(f);
+        for (var di = 0; di < app.documents.length; di++) {
+            try {
+                if (app.documents[di].fullName.fsName === f.fsName) {
+                    doc = app.documents[di];
+                    docWasOpen = true;
+                    break;
+                }
+            } catch (eD0) {}
+        }
+        if (doc === null) doc = app.open(f);
         try { doc.windows[0].minimize(); } catch (eWin) {}
         temp = doc.duplicate("psl_thumb", true);
         try { temp.windows[0].minimize(); } catch (eWin2) {}
@@ -2781,18 +2913,24 @@ function PSL_EnsureThumb(fsPath) {
         var pngOpts = new PNGSaveOptions();
         pngOpts.compression = 6;
         pngOpts.interlaced = false;
-        temp.saveAs(new File(pngPath), pngOpts, true, Extension.LOWERCASE);
+        var outFile = new File(pngPath);
+        if (force && outFile.exists) {
+            try { outFile.remove(); } catch (eRmOld) {}
+        }
+        temp.saveAs(outFile, pngOpts, true, Extension.LOWERCASE);
         temp.close(SaveOptions.DONOTSAVECHANGES);
         temp = null;
-        doc.close(SaveOptions.DONOTSAVECHANGES);
-        doc = null;
+        if (!docWasOpen && doc !== null) {
+            doc.close(SaveOptions.DONOTSAVECHANGES);
+            doc = null;
+        }
         if (prevDoc !== null && prevDoc !== undefined) {
             try { if (prevDoc.valid) app.activeDocument = prevDoc; } catch (eAct) {}
         }
         return "OK:" + pngPath;
     } catch (e) {
         try { if (temp !== null) temp.close(SaveOptions.DONOTSAVECHANGES); } catch (e2) {}
-        try { if (doc !== null) doc.close(SaveOptions.DONOTSAVECHANGES); } catch (e3) {}
+        try { if (!docWasOpen && doc !== null) doc.close(SaveOptions.DONOTSAVECHANGES); } catch (e3) {}
         if (prevDoc !== null && prevDoc !== undefined) {
             try { if (prevDoc.valid) app.activeDocument = prevDoc; } catch (e4) {}
         }
@@ -2843,4 +2981,148 @@ function _pslB64(input) {
              + _PSL_B64C.charAt(c3 & 0x3f);
     }
     return out;
+}
+
+// ============================================================
+// LUT库（beta）：选择目录 + 给当前文档添加颜色查找调整图层
+// profile 数据由面板（luts.js）根据 .cube 生成并缓存为 .icc 文件；
+// 这里只负责读取 cube/icc 文件并在 PS 中创建/设置 ColorLookup 调整层。
+// 错误码由面板转换成中文提示，避免 JSX 中文编码差异。
+// ============================================================
+function PSL_PickLutFolder(initial) {
+    try {
+        var start = null;
+        var p = _pslNorm(initial);
+        if (p !== "") {
+            var f = new Folder(p);
+            if (f.exists) start = f;
+        }
+        var title = "\u9009\u62e9 LUT \u6587\u4ef6\u5939\uff08.cube\uff09";
+        var picked = start ? start.selectDlg(title) : Folder.selectDialog(title);
+        if (!picked) return "ERR:CANCEL";
+        return "OK:" + _pslNorm(picked.fsName);
+    } catch (e) {
+        return "ERR:" + e.message;
+    }
+}
+
+function PSL_ApplyCubeLut(cubePath, iccPath, layerName, lutLabel) {
+    var layer = null;
+    try {
+        if (!cubePath || !iccPath) return "ERR:LUT_BAD_ARGS";
+        if (!app.documents || app.documents.length < 1) return "ERR:LUT_NO_DOC";
+        var doc = app.activeDocument;
+        if (doc.mode != DocumentMode.RGB) return "ERR:LUT_NOT_RGB:" + String(doc.mode);
+        var cf = new File(String(cubePath));
+        if (!cf.exists) return "ERR:LUT_FILE_MISSING";
+        var pf = new File(String(iccPath));
+        if (!pf.exists) return "ERR:LUT_CACHE_MISSING";
+
+        cf.encoding = "BINARY";
+        if (!cf.open("r")) return "ERR:LUT_READ_CUBE";
+        var cubeData = cf.read();
+        cf.close();
+        pf.encoding = "BINARY";
+        if (!pf.open("r")) return "ERR:LUT_READ_ICC";
+        var profileData = pf.read();
+        pf.close();
+        if (!cubeData || !profileData || cubeData.length < 1 || profileData.length < 1) return "ERR:LUT_EMPTY";
+
+        var cT = charIDToTypeID;
+        var sT = stringIDToTypeID;
+
+        // 先创建空颜色查找调整层（实测 PS 2025 / 26.0 可用）
+        var mk = new ActionDescriptor();
+        var rf = new ActionReference();
+        rf.putClass(sT("adjustmentLayer"));
+        mk.putReference(cT("null"), rf);
+        var usingDesc = new ActionDescriptor();
+        var typeDesc = new ActionDescriptor();
+        typeDesc.putEnumerated(sT("lookupType"), sT("colorLookupType"), sT("3DLUT"));
+        usingDesc.putObject(cT("Type"), sT("colorLookup"), typeDesc);
+        mk.putObject(cT("Usng"), sT("adjustmentLayer"), usingDesc);
+        executeAction(cT("Mk  "), mk, DialogModes.NO);
+        try { layer = doc.activeLayer; } catch (eLayer) { layer = null; }
+
+        // 写入 LUT 文件数据与自定义 profile
+        var sd = new ActionDescriptor();
+        var sr = new ActionReference();
+        sr.putEnumerated(sT("adjustmentLayer"), cT("Ordn"), cT("Trgt"));
+        sd.putReference(cT("null"), sr);
+        var to = new ActionDescriptor();
+        to.putEnumerated(sT("lookupType"), sT("colorLookupType"), sT("3DLUT"));
+        to.putBoolean(sT("dither"), false);
+        to.putBoolean(sT("invert"), false);
+        to.putEnumerated(sT("LUTFormat"), sT("LUTFormatType"), sT("LUTFormatCUBE"));
+        to.putString(sT("name"), String(lutLabel || layerName || "LUT"));
+        to.putString(sT("LUT3DFileName"), String(cubePath));
+        to.putData(sT("LUT3DFileData"), cubeData);
+        to.putData(sT("profile"), profileData);
+        sd.putObject(cT("T   "), sT("colorLookup"), to);
+        executeAction(cT("setd"), sd, DialogModes.NO);
+
+        try {
+            if (!layer) layer = doc.activeLayer;
+            if (layer) layer.name = String(layerName || lutLabel || "LUT");
+        } catch (eName) {}
+        try { app.refresh(); } catch (eRefresh) {}
+        return "OK:" + (layer && layer.name ? layer.name : String(layerName || "LUT"));
+    } catch (e) {
+        if (layer) { try { layer.remove(); } catch (eRm) {} }
+        return "ERR:LUT_APPLY:" + String(e.message || e);
+    }
+}
+
+// 把当前打开的文档导出成一张小尺寸 JPEG，供 LUT 库做预览底图。
+// 只操作文档副本，不修改用户正在编辑的原文档；没有文档/非 RGB 时返回错误码，由面板回退到默认人像。
+function PSL_ExportLutReference(outPath, maxW, maxH) {
+    var dup = null;
+    var orig = null;
+    var prevDialogs = app.displayDialogs;
+    try {
+        if (!outPath) return "ERR:LUT_REF_BAD_ARGS";
+        if (!app.documents || app.documents.length < 1) return "ERR:LUT_NO_DOC";
+        orig = app.activeDocument;
+        if (orig.mode != DocumentMode.RGB) return "ERR:LUT_NOT_RGB:" + String(orig.mode);
+        var ow = orig.width.as("px"), oh = orig.height.as("px");
+        if (!ow || !oh) return "ERR:LUT_REF_EMPTY";
+        var mw = Number(maxW) || 480, mh = Number(maxH) || 480;
+        if (mw < 32) mw = 32;
+        if (mh < 32) mh = 32;
+        var scale = Math.min(mw / ow, mh / oh);
+        if (scale > 1) scale = 1;
+        var tw = Math.max(1, Math.round(ow * scale));
+        var th = Math.max(1, Math.round(oh * scale));
+
+        var outFile = new File(String(outPath));
+        try {
+            if (outFile.parent && !outFile.parent.exists) outFile.parent.create();
+        } catch (eMk) {}
+        try { if (outFile.exists) outFile.remove(); } catch (eRm) {}
+
+        app.displayDialogs = DialogModes.NO;
+        dup = orig.duplicate("__mumu_lut_ref__", true);
+        app.activeDocument = dup;
+        try { dup.flatten(); } catch (eFlat) {}
+        // 16/32 位 RGB 文档 JPEG 直接保存可能失败，副本统一转 8 位（不动原文档）
+        try { if (dup.bitsPerChannel != BitsPerChannelType.EIGHT) dup.bitsPerChannel = BitsPerChannelType.EIGHT; } catch (eBits) {}
+        if (tw !== Math.round(ow) || th !== Math.round(oh)) {
+            dup.resizeImage(UnitValue(tw, "px"), UnitValue(th, "px"), orig.resolution, ResampleMethod.BICUBIC);
+        }
+        var opt = new JPEGSaveOptions();
+        opt.quality = 9;
+        opt.embedColorProfile = false;
+        opt.formatOptions = FormatOptions.STANDARDBASELINE;
+        dup.saveAs(outFile, opt, true, Extension.LOWERCASE);
+        try { dup.close(SaveOptions.DONOTSAVECHANGES); } catch (eClose) {}
+        dup = null;
+        try { app.activeDocument = orig; } catch (eAct) {}
+        app.displayDialogs = prevDialogs;
+        return "OK:" + _pslNorm(outFile.fsName);
+    } catch (e) {
+        try { if (dup) dup.close(SaveOptions.DONOTSAVECHANGES); } catch (eC) {}
+        try { if (orig) app.activeDocument = orig; } catch (eA) {}
+        try { app.displayDialogs = prevDialogs; } catch (eD) {}
+        return "ERR:LUT_REF_EXPORT:" + String(e.message || e);
+    }
 }
