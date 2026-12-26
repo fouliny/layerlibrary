@@ -78,7 +78,7 @@
 
   /* ---------- 状态 ---------- */
   let state = { categories: [], items: [], trash: [] };
-  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", brushSaveDir: "", brushSharedPath: "", lutDir: "", globalSearch: false, trashDays: 0 };
+  let settings = { assetDir: "", clickMode: "single", cardSize: 120, theme: "midgray", sortKey: "manual", sortDir: "desc", lastFilter: "", remotePath: "", brushSaveDir: "", brushSharedPath: "", lutDir: "", globalSearch: false, trashDays: 0, brushEnabled: true, lutEnabled: true };
   // 磁盘扫描索引：{ "C:/.../foo.psd": "1735000000000:12345", ... }  用于增量扫描
   // 只存指纹（mtime+size），不存其它元数据，体积很小（~50 字节/素材）
   let scanIndex = {};
@@ -584,7 +584,7 @@
   // ⚠ 版本检测必要：ExtendScript 全局在 PS 运行期间一直保留，重开面板不会更新旧脚本，
   //    旧版脚本缺新函数 → 扫描静默失败（只显分类不显素材）
   // 内部重试 3 次：CEP 偶发时序问题（CEF 加载完但 ExtendScript 还没编译好 hostscript）
-  const REQUIRED_SCRIPT_VERSION = "33.6.1";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
+  const REQUIRED_SCRIPT_VERSION = "33.7.1";   // 须与 hostscript.jsx 的 PSL_SCRIPT_VERSION 同步
   let hostScriptVersion = "";                 // 检测到的 hostscript 实际版本（设置面板展示）
 
   // 语义化版本比较：'32.1.1' > '32.1' > '32'（缺段补 0）；返回 a > b
@@ -4694,6 +4694,7 @@
           : " · 未连接 PS（脚本未加载）");
     }
     markThemeChips(settings.theme || "midgray");
+    syncModuleToggles();
     if (_availableUpdateVersion && !_updating) {
       const curStatus = updStatus ? String(updStatus.textContent || "") : "";
       if (!curStatus) {
@@ -4709,6 +4710,16 @@
   const globalSettingsBtn = $("#globalSettingsBtn");
   if (globalSettingsBtn) globalSettingsBtn.addEventListener("click", openGlobalSettings);
   if (globalSetMask) globalSetMask.addEventListener("mousedown", (e) => { if (e.target === globalSetMask) closeGlobalSettings(); });
+
+  // 全局设置：画笔库 / LUT库 独立开关（关闭后隐藏板块，下次开面板不加载对应代码）
+  const toggleBrushModuleBtn = $("#toggleBrushModule");
+  if (toggleBrushModuleBtn) toggleBrushModuleBtn.addEventListener("click", () => {
+    setModuleEnabled("brushes", !isModuleEnabled("brushes"));
+  });
+  const toggleLutModuleBtn = $("#toggleLutModule");
+  if (toggleLutModuleBtn) toggleLutModuleBtn.addEventListener("click", () => {
+    setModuleEnabled("luts", !isModuleEnabled("luts"));
+  });
 
   // 作者 VX：点击复制到剪贴板
   const authorVx = $("#authorVx");
@@ -6426,6 +6437,176 @@
     timer = setTimeout(run, maxDelay || 2000);
   }
 
+  /* ============================================================
+     功能模块按需加载（画笔库 / LUT库）
+     - 全局设置可关闭：关闭后顶部标签隐藏
+     - 面板启动只加载开启模块的 CSS/JS；两个都关时不加载任何模块代码
+     - brushes.js / luts.js 仍自初始化，由这里统一负责板块切换
+     ============================================================ */
+  var MODULE_DEFS = {
+    brushes: {
+      label: "画笔库",
+      css: ["brushes.css"],
+      js: ["vendor/ag-psd-abr.js", "brush-abr.js", "brush-shared.js", "brushes.js"]
+    },
+    luts: { label: "LUT库", css: ["luts.css"], js: ["luts.js"] }
+  };
+  var moduleLoadState = { brushes: "idle", luts: "idle" };
+  var currentMode = "assets";
+
+  function isModuleEnabled(name) {
+    if (name === "brushes") return settings.brushEnabled !== false;
+    if (name === "luts") return settings.lutEnabled !== false;
+    return true;
+  }
+
+  function syncModuleToggles() {
+    var defs = [["toggleBrushModule", "brushes"], ["toggleLutModule", "luts"]];
+    for (var i = 0; i < defs.length; i++) {
+      var btn = document.getElementById(defs[i][0]);
+      if (!btn) continue;
+      var on = isModuleEnabled(defs[i][1]);
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+    }
+  }
+
+  function applyModuleVisibility() {
+    var tabs = document.querySelectorAll("#modeTabs .mode-tab");
+    for (var i = 0; i < tabs.length; i++) {
+      var m = tabs[i].getAttribute("data-mode");
+      if (m === "brushes") tabs[i].hidden = !isModuleEnabled("brushes");
+      else if (m === "luts") tabs[i].hidden = !isModuleEnabled("luts");
+    }
+    if (!isModuleEnabled("brushes") && window.MumuBrushLibrary && typeof window.MumuBrushLibrary.setVisible === "function") {
+      try { window.MumuBrushLibrary.setVisible(false); } catch (eHB) {}
+    }
+    if (!isModuleEnabled("luts") && window.MumuLutLibrary && typeof window.MumuLutLibrary.setVisible === "function") {
+      try { window.MumuLutLibrary.setVisible(false); } catch (eHL) {}
+    }
+    if ((currentMode === "brushes" && !isModuleEnabled("brushes")) ||
+        (currentMode === "luts" && !isModuleEnabled("luts"))) {
+      switchMode("assets");
+    }
+    syncModuleToggles();
+  }
+
+  function switchMode(mode) {
+    if (mode !== "brushes" && mode !== "luts") mode = "assets";
+    if (mode === "brushes" && !isModuleEnabled("brushes")) mode = "assets";
+    if (mode === "luts" && !isModuleEnabled("luts")) mode = "assets";
+    currentMode = mode;
+    var isBrush = mode === "brushes";
+    var isLut = mode === "luts";
+    document.body.classList.toggle("mode-brush", isBrush);
+    document.body.classList.toggle("mode-lut", isLut);
+    var bv = document.getElementById("brushView");
+    var lv = document.getElementById("lutView");
+    if (bv) bv.hidden = !isBrush;
+    if (lv) lv.hidden = !isLut;
+    var tabs = document.querySelectorAll("#modeTabs .mode-tab");
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].classList.toggle("active", tabs[i].getAttribute("data-mode") === mode);
+    }
+    try {
+      if (window.MumuBrushLibrary && typeof window.MumuBrushLibrary.setVisible === "function") {
+        window.MumuBrushLibrary.setVisible(isBrush);
+      }
+      if (window.MumuLutLibrary && typeof window.MumuLutLibrary.setVisible === "function") {
+        window.MumuLutLibrary.setVisible(isLut);
+      }
+    } catch (eMode) { console.warn("[MuMu助手] 切换板块失败:", eMode); }
+  }
+
+  var modeTabsEl = document.getElementById("modeTabs");
+  if (modeTabsEl) modeTabsEl.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".mode-tab") : null;
+    if (!btn) return;
+    switchMode(btn.getAttribute("data-mode"));
+  });
+
+  function loadModuleCss(href) {
+    try {
+      var links = document.querySelectorAll("link[data-mumu-module-css]");
+      for (var i = 0; i < links.length; i++) {
+        if (links[i].getAttribute("data-mumu-module-css") === href) return;
+      }
+      var link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = href;
+      link.setAttribute("data-mumu-module-css", href);
+      (document.head || document.documentElement).appendChild(link);
+    } catch (eCss) {}
+  }
+
+  function loadModuleScript(src, done) {
+    try {
+      var s = document.createElement("script");
+      s.src = src;
+      s.async = false;
+      s.setAttribute("data-mumu-module-src", src);
+      var finished = false;
+      function fin(err) { if (finished) return; finished = true; done(err); }
+      s.onload = function () { fin(null); };
+      s.onerror = function () { fin(new Error("无法加载 " + src)); };
+      (document.body || document.head || document.documentElement).appendChild(s);
+    } catch (e) { done(e); }
+  }
+
+  function onModuleReady(name) {
+    applyModuleVisibility();
+    switchMode(currentMode);
+    console.log("[MuMu助手] 功能模块已加载:", MODULE_DEFS[name].label);
+  }
+
+  function loadModuleAssets(name) {
+    var def = MODULE_DEFS[name];
+    if (!def || !isModuleEnabled(name)) return;
+    if (moduleLoadState[name] === "loading" || moduleLoadState[name] === "loaded" || moduleLoadState[name] === "error") return;
+    moduleLoadState[name] = "loading";
+    for (var c = 0; c < def.css.length; c++) loadModuleCss(def.css[c]);
+    var idx = 0;
+    function next() {
+      if (idx >= def.js.length) {
+        moduleLoadState[name] = "loaded";
+        onModuleReady(name);
+        return;
+      }
+      var src = def.js[idx++];
+      loadModuleScript(src, function (err) {
+        if (err) {
+          moduleLoadState[name] = "error";
+          console.error("[MuMu助手] 加载功能模块失败:", name, src, err);
+          toast(def.label + "加载失败，请重载面板", true);
+          return;
+        }
+        next();
+      });
+    }
+    next();
+  }
+
+  function loadEnabledModules() {
+    if (isModuleEnabled("brushes")) loadModuleAssets("brushes");
+    if (isModuleEnabled("luts")) loadModuleAssets("luts");
+  }
+
+  function setModuleEnabled(name, on) {
+    var enabled = !!on;
+    if (!MODULE_DEFS[name]) return;
+    if (isModuleEnabled(name) === enabled) { syncModuleToggles(); return; }
+    settings[name === "brushes" ? "brushEnabled" : "lutEnabled"] = enabled;
+    try { saveSettings(); } catch (eSave) {}
+    if (!enabled && currentMode === name) switchMode("assets");
+    applyModuleVisibility();
+    if (enabled) {
+      loadModuleAssets(name);
+      toast(MODULE_DEFS[name].label + "已开启");
+    } else {
+      toast(MODULE_DEFS[name].label + "已关闭，重开面板后不再加载");
+    }
+  }
+
   async function init() {
     // 保险：确保所有弹层初始是关闭的（不依赖 HTML 上的 hidden 属性）
     modalMask.hidden = true;
@@ -6444,6 +6625,8 @@
     setTimeout(function () { if (initLoadingEl) initLoadingEl.hidden = true; }, 20000);
 
     loadSettings();
+    applyModuleVisibility();
+    switchMode("assets");
     try { markSort(); } catch (eMS) {}   // 排序按钮高亮必须按已保存的 sortKey/sortDir 回显
     markGlobalSearch();
     loadState();
@@ -6465,6 +6648,9 @@
     //    彻底避免"开面板 = 一串串行 evalScript"导致的卡顿
     renderAll();
     if (initLoadingEl) initLoadingEl.hidden = true;
+
+    // 素材库首帧出来后再按需加载开启的功能模块（画笔库 / LUT库）；关闭的模块不加载任何代码
+    loadEnabledModules();
 
     // 首帧渲染完成后静默检查一次 GitHub 最新版本（只发一次请求，失败不重试，避免网差拖慢面板）
     if (isCEP && !MOCK) {

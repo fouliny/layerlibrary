@@ -6,7 +6,7 @@
 
 **项目一句话**：一个跑在 Adobe Photoshop 里的 CEP 扩展，把磁盘文件夹当素材库（分类=文件夹、素材=文件），提供秒开浏览、一键插入画布、插到人物后方、SMB 远程同步、自动更新。
 
-**当前版本**：`33.6.1`（真源：`version.json`，由 `scripts/bump-version.ps1` 同步到各代码文件）
+**当前版本**：`33.7.1`（真源：`version.json`，由 `scripts/bump-version.ps1` 同步到各代码文件）
 
 ---
 
@@ -156,8 +156,8 @@ Node 通道函数（都在 `main.js` 的 Node 区块内）：
 ## 7. 关键业务流程（改之前先读对应函数）
 
 ### 7.1 启动时序
-`init()` → `loadSettings` → `loadState` → `migrateState` → `loadScanIndex` → 先渲染（此时用 localStorage + `.mu_index.json`，**秒开**）→ `ensureHost()` → `whenIdle(() => runBackgroundSync(), 2000)`（首次交互或最多 2 秒后才跑后台校正）。
-**渲染绝不能等扫描**，这是"秒开"的关键；扫描只做后台校正。
+`init()` → `loadSettings` → `applyModuleVisibility()` + `switchMode("assets")`（隐藏关闭模块的标签，不加载其代码）→ `loadState` → `migrateState` → `loadScanIndex` → 先渲染（此时用 localStorage + `.mu_index.json`，**秒开**）→ `loadEnabledModules()`（只加载 `brushEnabled` / `lutEnabled` 为 true 的模块 CSS/JS）→ `ensureHost()` → `whenIdle(() => runBackgroundSync(), 2000)`（首次交互或最多 2 秒后才跑后台校正）。
+**渲染绝不能等扫描**，这是"秒开"的关键；扫描只做后台校正。画笔库、LUT库默认开启；全局设置里关闭后重开面板不会请求/执行它们的 JS/CSS（`brushes.js` 约 200KB、`luts.js` 约 86KB、`vendor/ag-psd-abr.js` + `brush-abr.js` + `brush-shared.js` 约 424KB），两个都关时启动只加载素材库核心。
 
 ### 7.2 保存素材
 选中图层 → `saveCurrentLayers()` → **先弹命名框**（`PSL_SelectedNames()` 取默认名 → `nativeInput()` 让用户改，清空=保持默认，取消=不入库）→ 宿主 `PSL_CaptureSelected(dir, nameOverride)` 存 PSD + 缩略图（120px）+ `.meta.json` → 前端立即插入条目（不等扫描）→ 后台扫描校正。
@@ -210,7 +210,7 @@ Node 通道函数（都在 `main.js` 的 Node 区块内）：
 - 卡片删除：`#lutGrid` 上的 `.lut-card` 右键弹 `#lutItemCtxMenu` →「删除 LUT…」；`deleteLutItem(item)` 先 `bridge.askConfirm`（标题「删除 LUT」），确认后 `fs.unlinkSync(item.path)` 直接删除 `.cube` 原文件，同时删掉该 LUT 对应的 profile 缓存文件（`profileCachePathFor(item)`），更新 `state.items/itemByKey/previews/activeKey`，重建分组；若当前分组已空则回到「全部 LUT」。**只删 `.cube` 原文件和对应缓存，不删分组文件夹**；正在应用中的 LUT 禁止删除。
 - 缩略图大小：底部 `#lutSizeRange`（80–260，step 4，默认 120）→ `applyLutCardSize()` 写 `#lutGrid` CSS 变量 `--lut-card-min` 并把值存 `localStorage["mumu_lut_thumb_size_v1"]`；`.lut-grid` 列宽用 `minmax(var(--lut-card-min, 122px), 1fr)`。
 - 显示方式（v33.6.1）：工具栏 `#lutViewToggles` 两个互斥按钮「预览 / 名称」（`data-lut-view="preview|name"`），`state.viewMode` 存 `localStorage["mumu_lut_view_mode_v1"]`（默认 `preview`）。`setViewMode(mode, persist)` 写偏好、切换 `lutView.name-mode` / `lutGrid.name-only`、重绘卡片；`buildCard()` 在名称模式不创建 `.lut-preview`，只渲染 `.lut-meta > .lut-name`（卡片加 `.name-only`，紧凑多列列表，长名称换行）；名称模式不调用 `ensureReferenceForVisible()` / `captureCurrentReference()`，`observeCards()` / `schedulePreview()` / `processPreviewQueue()` 均提前返回，避免白算预览图和导出当前文档；点击名称卡片仍走 `applyLut()`。切回预览时重绘卡片并调用 `ensureReferenceForVisible(false)` 刷新底图。名称模式通过 CSS 隐藏 `#lutRefBtn` 与 `.lut-size-row`，底栏提示改成「名称显示 · 点击 LUT 给当前文档添加颜色查找图层」；`updateReferenceUI()` / `lutRefStatus` 也同步说明当前不加载预览图。
-- UI：第三个 tab 为 `button.mode-tab[data-mode="luts"]`；`index.html` 里 `#lutView` / `#lutSide` / `#lutGrid` / `#lutSetMask` / `#lutGroupCtxMenu` / `#lutItemCtxMenu` 等。**模式切换统一由 `brushes.js` 的 `switchMode()` 负责**（支持 `assets` / `brushes` / `luts`，切 body `mode-lut`），它调用 `window.MumuLutLibrary.setVisible(isLut)`；`luts.js` 自己不绑 tab 点击。
+- UI：第三个 tab 为 `button.mode-tab[data-mode="luts"]`；`index.html` 里 `#lutView` / `#lutSide` / `#lutGrid` / `#lutSetMask` / `#lutGroupCtxMenu` / `#lutItemCtxMenu` 等。**模式切换统一由 `main.js` 的 `switchMode()` 负责**（v33.7.0 起；支持 `assets` / `brushes` / `luts`，切 body `mode-lut` / `mode-brush`），它调用 `window.MumuBrushLibrary.setVisible(isBrush)` / `window.MumuLutLibrary.setVisible(isLut)`；`brushes.js` 与 `luts.js` 自己都不绑 tab 点击。顶部标签、全局设置按钮、板块设置按钮 `.module-settings-btn` 的样式已统一在 `styles.css`，这样不加载 `brushes.css` / `luts.css` 时公共 UI 仍正常。
 
 **解析与 ICC 生成**
 - `parseCubeText()`：读 `LUT_3D_SIZE`、`DOMAIN_MIN/MAX`，跳过 `TITLE` / `LUT_*` 等关键字行；数据行必须齐全（`n³` 行 × 3 通道）；仅支持 0–1 domain。默认用 `require("buffer").Buffer`，**不要假定 CEP 页面一定有全局 `Buffer`**。
@@ -405,7 +405,7 @@ git push origin main
 - **不要假定 CEP 面板页面存在全局 `Buffer`**：`main.js` 自身在 CEP 里可能能 `require("fs")`/`require("crypto")`，但 `brushes.js` 运行在面板网页上下文，`Buffer` 可能未注入；v33.0.7 的 `canSelectiveReadAbr()` 曾因 `Buffer` 未定义直接返回 false，导致退回 `bridge.fs.readFileSync` 全量读 474MB `Brushes.psp` 并同步解析，卡死面板、缩略图全成 fallback、查重无结果。现在选择性读取、ABR 元数据拼接（`buildSelectiveMetaBytes`）、sample/pattern 索引、`loadAbrSampleFromFile`、`sampleRawSignatureFromCache` 全部只用 `Uint8Array`/`DataView`，`Buffer` 只留在有 `typeof Buffer !== "undefined"` 保护的可选分支里。
 - **缩略图加载链路**：`readAbrMetaSelective` 只把 desc/phry/可选 patt 拼成小 ABR 交给 `agPsdAbr.readAbr`，样本按 `samp` 索引按需 `openSync/readSync` 单独拼成 mini-ABR 解码；`flushAbrSampleQueue` 每 tick 只解码 1 支并只在成功时 `refreshLoadedThumbs()`；`setThumbImageSrc` 比对 `img.__mumuThumbSrc`，避免给未就绪卡片反复赋相同 fallback `src`。`attachRealThumbs` 当画笔总数相等且名字顺序一致时按顺序匹配；否则 `byKey` 保存同组同名数组队列 `takeBrushByKey`，解决 210 支同名画笔全部落到第一支样本的问题。若以后发现 Photoshop 面板顺序和 `Brushes.psp` 在“同名同组”上仍有偏差，优先怀疑这里，可在真实 PS 中断点或临时 `console.log` 每个 `list[i].name` 的 `_dataBrush.shape.sampledData` 是否重复。
 - **查重**：`sampleRawSignatureFromCache(cache, sampleId)` 直接读 `samp` 每条记录的 dataStart..dataEnd（跳过 4 字节长度和样本 UUID 区，避免同内容不同 UUID 被误判不同），先用 `bridge.hashBuffer`（`main.js` 内 `crypto.createHash("sha1").update(buf)`，接受 Uint8Array）算 SHA1，不可用再对 ≤64KB 全量 / 大块首尾各 32KB 兜底，并拼上 `rawLen`；每个 sampleId 结果缓存在 `cache.sampleRawSig`。真实 700 支/608 个唯一样本耗时约 0.6s。`computeBrushFingerprint` 优先用原始样本哈希，selective 缓存不再逐支解压重采样。
-- **默认板块**：`loadPrefs()` 无条件返回 `"assets"`，`switchMode()` 不再写 `activeMode`/`LS_MODE`；`settings.json` 里旧的 `"activeMode":"brushes"` 直接忽略，每次重开面板固定素材库。
+- **默认板块**：`loadPrefs()` 无条件返回 `"assets"`；`main.js` 的 `switchMode()` 不写 `activeMode`/`LS_MODE`；`settings.json` 里旧的 `"activeMode":"brushes"` 直接忽略，每次重开面板固定素材库。
 - **移动流程**：同 9.14；构建 ABR 时 `assembleAbr({ fsWrite })` 直接边读 `Brushes.psp` 样本边写临时文件，不把 464MB 全部放内存；回滚只在失败路径才触发。真机注意：如果同一 Photoshop 会话里连续移动两次，`Brushes.psp` 可能还没被 PS 写回磁盘，第二次校验会提示重启 PhotoShop；`validateGroupInPsp` 的提示保留。v33.0.9 起，导入新顶层分组后的校验不再要求原有画笔顺序和追加画笔位置完全一致（PS 导入重建 ABR 可能改变相对位置），改为按「分组+名称」计数校验：原有画笔一个不少、目标分组只多出移动的这一支；数量仍严格校验。回滚前仍删除新导入的顶层分组并重导入原样 ABR。
 - **查重按钮位置**：v33.0.9 起 `#brushDedupBtn` 从底部 `.brush-footer` 移到 `.content-head` 标题行（`ch-title`/`ch-count` 右侧、`brushSettingsBtn` 左侧），避免底部 toast 遮挡或窄面板不可见；样式在 `brushes.css` 的 `.content-head .brush-dedup-btn` 覆盖。
 - **单支画笔右键删除**（v33.1.0）：`#brushItemCtxMenu` 为画笔卡片专用右键菜单（仅「删除画笔…」），`grid` 的 `contextmenu` 事件从 `.brush-card.__brushItem` 取对象；共享画笔 `source !== "local"` 只提示只读不弹删除。点击删除走 `deleteBrushItem(item)`：先 `askConfirm` 二次确认，再 `PSL_GetBrushPresets(true)` 重新读取最新画笔树，按 `i` + `path` 定位目标（防止同名画笔删错），调用 `PSL_DeleteBrush(i, path)` 原生删除，清空当前选中态后 `loadBrushes(false)` 刷新；与删除分组共用 `state.deleting` 互斥。右删除后 `Brushes.psp` 可能尚未写回磁盘，缩略图会暂时按名称兜底，重启 PS 后恢复完全准确；不要为了测试删除用户真实画笔。
@@ -437,8 +437,18 @@ git push origin main
 - **UI 验证方式**：`temp/ui-test.html`（由真实 `index.html` 替换 `main.js` 为 `mock-bridge.js`）+ Edge headless CDP 已覆盖：第三个 tab 切换、宽/窄面板侧栏与分组下拉、分组筛选、中文搜索、预览图生成（含中文名/子目录）、点击卡片构造的 `PSL_ApplyCubeLut` 参数、缓存写入、设置弹窗展示、清理缓存、切回素材库再切回 LUT 保留状态。没有 `omni_device_use` 时无法自动点真实 CEP 面板，汇报时必须说明真机验证是 COM 宿主测试 + 面板页面模拟，不要把模拟当真实面板点击。
 - **缓存清理（v33.6.0 已更新）**：只删 `<LUT 目录>/.mumu-lut-cache`；不要再按旧版 `<配置目录>/lut-cache` 清理（旧目录由迁移逻辑一次性处理）。不要用 `rm -rf` 整个配置目录或 LUT 目录，也不要清 `settings.json`（`lutDir` 需跨重装/升级保留）和 `.mumu-lut-order.json`。`ensureProfileFile` 写缓存时用临时文件 + rename，写入异常时先删 `.tmp` 再直写，避免留半个 `.icc` 导致下次命中坏文件（`statSync.size > 128` 才复用）。
 - **v33.6.0 验证记录**：Edge headless + 虚拟文件系统 mock bridge（`__MUMU_LUT_TEST__`）63 条断言全过：旧 C 盘 `lut-cache/lut-ref` 迁移并清理、缓存/预览落 LUT 目录隐藏目录、缩略图滑块实时改 CSS 变量并持久化、DOM 拖拽分组排序与重扫恢复顺序、重命名冲突/非法名/成功/嵌套/当前选中分组跟随/顺序保持、分组右键菜单、卡片右键删除（取消保留、确认删 `.cube` 与 profile 缓存、空分组回退全部）、清理缓存保留顺序文件与 `.cube`、未设 LUT 目录回退默认人像。`node scripts/smoke-main.js` 通过。真实 PS COM/真实 CEP 面板未在本轮重跑（LUT 本轮改动全在面板前端，宿主脚本未改）。
-- **打包/更新清单**：`build-release.bat` 的显式文件列表已加 `luts.js`、`luts.css`；以后新增板块文件（HTML 引用到的 JS/CSS）必须同步进这个列表，否则发出去的包新 tab 白屏/404。在线更新是整包覆盖，不需要单独列 LUT 文件，但更新后 `ensureHost()` 会按 `PSL_SCRIPT_VERSION` 重载 hostscript（现在应为 `33.6.1`）。
+- **打包/更新清单**：`build-release.bat` 的显式文件列表已加 `luts.js`、`luts.css`；以后新增板块文件（HTML 引用到的 JS/CSS）必须同步进这个列表，否则发出去的包新 tab 白屏/404。在线更新是整包覆盖，不需要单独列 LUT 文件，但更新后 `ensureHost()` 会按 `PSL_SCRIPT_VERSION` 重载 hostscript（现在应为 `33.7.1`）。
 - **模式默认值**：`loadPrefs()` 仍固定返回 `"assets"`（启动不记忆上次板块）；LUT 的 `lutDir` 存在 `settings`（经 `bridge.getSetting/setSetting`），不要写成 `localStorage` 里自定义 key，保持和 main.js 设置体系一致。
+
+### 9.17 功能模块开关与按需加载（v33.7.0）
+
+- 全局设置弹窗新增两个开关：`#toggleBrushModule`、`#toggleLutModule`，对应 `settings.brushEnabled` / `settings.lutEnabled`，默认均为 `true`（老版本 `settings.json` 没有这两个字段时按开启处理，不能把缺失当关闭）。
+- `index.html` **不再静态引入** `brushes.css` / `luts.css` 和 `vendor/ag-psd-abr.js` / `brush-abr.js` / `brush-shared.js` / `brushes.js` / `luts.js`；只保留 `styles.css` 和 `main.js`。`main.js` 的 `loadEnabledModules()` 在首帧渲染后按设置动态 `link`/`script` 注入：画笔库按顺序 `vendor/ag-psd-abr.js → brush-abr.js → brush-shared.js → brushes.js`，LUT库为 `luts.js`；两个模块各自加载 CSS。**不要把这些脚本改回 index.html 的静态 `<script>`**，否则关闭开关也照样加载，失去加速意义。
+- 开关行为：关闭时立即隐藏对应 `.mode-tab`、调用模块 `setVisible(false)`，若当前正在该板块则自动切回素材库；已加载的模块代码本次会话仍在内存（无法卸载），**重开面板后不再加载**。开启时若本次会话尚未加载则动态加载，加载完成后自动显示标签并可切换，无需重装/重载。
+- 公共样式边界：`.mode-tabs` / `.mode-tab` / `.global-settings-btn` / `.module-settings-btn` 及窄屏媒体查询必须在 `styles.css`，不能留在 `brushes.css` 或 `luts.css`——只开 LUT 或两个都关时仍要正常显示。画笔/LUT 各自专属样式才留在各自 CSS。
+- **侧栏默认隐藏（v33.7.1）**：`styles.css` 的 `.side` 在 `@media (min-width:520px)` 会 `display:flex`，所以 **`.brush-side, .lut-side { display:none !important; }` 必须写在 `styles.css`** 里兜底；否则两个模块都关闭、不加载 `brushes.css` / `luts.css` 时，宽面板会多出两个 172px 空侧栏，把素材库挤到右边并出现横向滚动条。进入对应板块时由 `brushes.css` 的 `body.mode-brush .brush-side` / `luts.css` 的 `body.mode-lut .lut-side`（后加载、更高优先级）显示。
+- 两个模块的显示契约：`brushes.js` 暴露 `window.MumuBrushLibrary.setVisible(on)`（内部负责首次 `loadBrushes`、保留网格和清理多选/右键菜单）；`luts.js` 原有 `window.MumuLutLibrary.setVisible(on)` 不变。tab 点击由 `main.js` 统一委托，不要再在模块里绑 `#modeTabs` 点击或改 `body.mode-*`。
+- 验证记录（v33.7.0 / v33.7.1）：Edge headless CDP 加载真实 `index.html`：30/30 断言 + 8/8 虚拟 FS 断言 + 13/13 宽面板（900×900）断言通过，覆盖默认全开加载 5 个 JS/2 个 CSS、标签切换与 `body.mode-*`、全局设置开关回显/持久化、两个都关后重开面板 0 个模块脚本/CSS 且无库对象、仅开 LUT/仅开画笔只加载各自 JS+CSS、当前页关闭模块自动回素材库、开启时动态按序加载、宽面板下分类/画笔/LUT 侧栏唯一显示且面板始终 x=172 无空白无横向滚动（含运行时关闭两模块）。`node scripts/smoke-main.js` 通过。本次未改宿主脚本。
 
 ---
 

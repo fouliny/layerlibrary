@@ -3,12 +3,7 @@
    复用 styles.css 的 .toolbar/.side/.dropdown/.search/.content-head
    ============================================================ */
 
-/* 顶部三个板块标签：窄面板略微收紧，保证 320px 宽度下不挤出 */
-@media (max-width: 430px) {
-  .mode-tab { padding: 0 7px; font-size: 11px; }
-  .mode-tab.active::after { left: 6px; right: 6px; }
-  .global-settings-btn { margin-left: 4px; padding: 0 7px 0 5px; font-size: 10px; }
-}
+/* 顶部板块标签的公共样式与窄面板收紧规则已统一放在 styles.css */
 
 /* LUT 模式：隐藏素材库主界面，侧栏位由 .lut-side 接管 */
 body.mode-lut #app > .toolbar,

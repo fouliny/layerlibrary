@@ -329,40 +329,29 @@
     });
   }
 
-  /* ---------------- 模式切换 ---------------- */
-  function switchMode(mode) {
-    var isBrush = mode === "brushes";
-    var isLut = mode === "luts";
+  /* ---------------- 板块显示（由 main.js 统一切换） ---------------- */
+  function setVisible(on) {
+    var isBrush = !!on;
     if (!isBrush && state.multiMode) setMultiMode(false);
-    var modeKey = isBrush ? "brushes" : (isLut ? "luts" : "assets");
-    // 不再写入 activeMode / LS_MODE，避免下次打开又自动落在画笔库
-    document.body.classList.toggle("mode-brush", isBrush);
-    document.body.classList.toggle("mode-lut", isLut);
     brushView.hidden = !isBrush;
-    if (window.MumuLutLibrary && typeof window.MumuLutLibrary.setVisible === "function") {
-      try { window.MumuLutLibrary.setVisible(isLut); } catch (eLutMode) {}
+    if (!isBrush) {
+      if (brushGroupMenu) brushGroupMenu.hidden = true;
+      if (brushCtxMenu) brushCtxMenu.hidden = true;
+      if (brushItemCtxMenu) brushItemCtxMenu.hidden = true;
+      return;
     }
-    var tabs = modeTabs.querySelectorAll(".mode-tab");
-    for (var i = 0; i < tabs.length; i++) {
-      tabs[i].classList.toggle("active", tabs[i].getAttribute("data-mode") === modeKey);
-    }
-    if (isBrush && !state.loaded && !state.loading) {
+    if (!state.loaded && !state.loading) {
       loadBrushes(false);
-    } else if (isBrush && state.loaded) {
+    } else if (state.loaded) {
       renderGroupUI();
       // 切回画笔库时保留已渲染的卡片，只有空网格才重建，避免来回切板块重复创建几百张卡片
       if (!grid || !grid.children || !grid.children.length) renderGrid();
     }
-    if (isBrush) ensureSharedItemsLoaded();
+    ensureSharedItemsLoaded();
   }
 
-  if (modeTabs) {
-    modeTabs.addEventListener("click", function (e) {
-      var btn = e.target && e.target.closest ? e.target.closest(".mode-tab") : null;
-      if (!btn) return;
-      switchMode(btn.getAttribute("data-mode"));
-    });
-  }
+  // 供 main.js（统一板块切换 / 按需加载后）调用
+  window.MumuBrushLibrary = { setVisible: setVisible };
 
   /* ---------------- 分组：左侧栏 + 窄面板下拉（同素材库分类栏交互） ---------------- */
   function setGroup(name) {
@@ -4895,7 +4884,7 @@
   if (brushSetSaveDir) brushSetSaveDir.value = state.saveDir || "";
   if (brushSetShared) brushSetShared.value = state.sharedPath || "";
 
-  var initialMode = loadPrefs();
+  loadPrefs();
   renderGroupUI();
-  switchMode(initialMode);
+  setVisible(false);
 })();

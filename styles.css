@@ -969,6 +969,9 @@ input[type="range"]::-webkit-slider-thumb {
   border-right: 1px solid var(--border);
   padding: 8px 6px;
 }
+/* 画笔库 / LUT库侧栏默认强制隐藏：关闭模块后不加载 brushes.css / luts.css 时，
+   宽面板的 .side{display:flex} 不能把这两个空侧栏显示出来挤占中间空白 */
+.brush-side, .lut-side { display: none !important; }
 .side-list { flex: 1; min-height: 0; overflow-y: auto; }
 .side-sep { height: 1px; background: var(--border); margin: 6px 2px; }
 .side .dd-item {
@@ -1050,3 +1053,134 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .pick-item:last-child { border-bottom: none; }
 .pick-item:hover { background: var(--card-hover); }
+
+/* ============================================================
+   顶部功能板块标签 / 全局设置按钮 / 板块设置按钮 / 模块开关
+   公共样式：画笔库、LUT库关闭时不加载各自 CSS，这些也必须正常显示
+   ============================================================ */
+.mode-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  height: 31px;
+  padding: 0 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.mode-tab {
+  position: relative;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0 11px;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  white-space: nowrap;
+}
+.mode-tab + .mode-tab { margin-left: 2px; }
+.mode-tab:hover { color: var(--text); }
+.mode-tab.active { color: var(--accent-h); font-weight: 700; }
+.mode-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 10px; right: 10px; bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px 2px 0 0;
+}
+.mode-tabs-spacer { flex: 1 1 auto; }
+.global-settings-btn {
+  align-self: center;
+  flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: auto; height: 22px;
+  margin: 0 2px 0 6px;
+  padding: 0 9px 0 7px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 10.5px; font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.global-settings-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border-2); }
+.global-settings-btn svg { flex: 0 0 auto; margin-right: 4px; }
+/* 启动检查发现新版本：文字变「有可用更新」，按钮用醒目的橙红色，和普通灰色胶囊明显区分 */
+.global-settings-btn.has-update {
+  background: #ff6a2b;
+  border-color: #ffb08a;
+  color: #fff;
+  font-weight: 700;
+  box-shadow: 0 0 0 2px rgba(255, 106, 43, 0.28), 0 1px 6px rgba(255, 106, 43, 0.35);
+}
+.global-settings-btn.has-update:hover {
+  background: #ff5410;
+  border-color: #ffc4a6;
+  color: #fff;
+}
+/* 板块设置按钮：放在各板块内容标题行右侧，与顶部栏的「全局设置」在位置、图标和文字上区分开 */
+.module-settings-btn {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px;
+  padding: 0 7px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 10px; font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.module-settings-btn:hover { background: var(--bg-3); color: var(--text); border-color: var(--border-2); }
+.module-settings-btn svg { flex: 0 0 auto; width: 11px; height: 11px; margin-right: 4px; }
+.no-flex-gap .content-head > .module-settings-btn { margin-left: auto; }
+@media (max-width: 430px) {
+  .mode-tab { padding: 0 7px; font-size: 11px; }
+  .mode-tab.active::after { left: 6px; right: 6px; }
+  .global-settings-btn { margin-left: 4px; padding: 0 7px 0 5px; font-size: 10px; }
+}
+
+/* 全局设置：功能模块开关 */
+.module-toggle-field { margin-top: 12px; margin-bottom: 8px; }
+.module-toggle-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.module-toggle-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.module-toggle-info { flex: 1 1 auto; min-width: 0; }
+.module-toggle-name { font-size: 11.5px; font-weight: 600; color: var(--text); line-height: 1.3; }
+.module-toggle-desc { margin-top: 2px; font-size: 10px; color: var(--text-dim); line-height: 1.35; }
+.switch-btn {
+  position: relative; flex: 0 0 auto;
+  width: 34px; height: 18px; padding: 0;
+  background: var(--bg-3);
+  border: 1px solid var(--border-2);
+  border-radius: 999px;
+  cursor: pointer; outline: none;
+  transition: background .15s, border-color .15s, box-shadow .15s;
+}
+.switch-btn:hover { border-color: var(--accent); }
+.switch-btn:focus-visible { box-shadow: 0 0 0 2px var(--accent-soft); }
+.switch-btn .switch-knob {
+  position: absolute; top: 2px; left: 2px;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: #cfcfcf;
+  box-shadow: 0 1px 2px rgba(0,0,0,.35);
+  transition: left .15s, background .15s;
+}
+.switch-btn.on { background: var(--accent); border-color: var(--accent); }
+.switch-btn.on .switch-knob { left: 18px; background: #fff; }
+.no-flex-gap .module-toggle-list > * + * { margin-top: 6px; }
+.no-flex-gap .module-toggle-row > * + * { margin-left: 8px; }

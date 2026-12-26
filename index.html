@@ -29,8 +29,6 @@
     })();
   </script>
   <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="brushes.css" />
-  <link rel="stylesheet" href="luts.css" />
 </head>
 <body>
   <div class="body-wrap">
@@ -64,7 +62,7 @@
       <button class="mode-tab" type="button" data-mode="brushes">画笔库（beta）</button>
       <button class="mode-tab" type="button" data-mode="luts">LUT库（beta）</button>
       <div class="mode-tabs-spacer"></div>
-      <button class="global-settings-btn" id="globalSettingsBtn" type="button" title="全局设置（主题 / 检查更新 / 重载面板 / 关于）">
+      <button class="global-settings-btn" id="globalSettingsBtn" type="button" title="全局设置（主题 / 功能模块 / 检查更新 / 重载面板 / 关于）">
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="14" cy="6" r="2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="2" fill="currentColor" stroke="none"/><circle cx="17" cy="18" r="2" fill="currentColor" stroke="none"/></svg>
         <span>全局设置</span>
       </button>
@@ -591,6 +589,31 @@
 
       <div class="hint" style="margin-top:2px;text-align:center;">主题修改即时生效，点击面板外关闭</div>
 
+      <div class="field module-toggle-field">
+        <label>功能模块（关闭后顶部隐藏，重开面板不再加载对应代码）</label>
+        <div class="module-toggle-list">
+          <div class="module-toggle-row">
+            <div class="module-toggle-info">
+              <div class="module-toggle-name">画笔库（beta）</div>
+              <div class="module-toggle-desc">分组、导入导出、共享同步与查重</div>
+            </div>
+            <button type="button" class="switch-btn on" id="toggleBrushModule" role="switch" aria-checked="true" title="开启或关闭画笔库">
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+          <div class="module-toggle-row">
+            <div class="module-toggle-info">
+              <div class="module-toggle-name">LUT库（beta）</div>
+              <div class="module-toggle-desc">扫描 .cube 并添加颜色查找图层</div>
+            </div>
+            <button type="button" class="switch-btn on" id="toggleLutModule" role="switch" aria-checked="true" title="开启或关闭 LUT 库">
+              <span class="switch-knob"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:-4px;margin-bottom:10px;text-align:center;">关闭后立即隐藏；两个都关可减少启动加载，开面板更快</div>
+
       <div class="hint" style="margin-top:10px;text-align:center;">
         <div id="verText">MuMu助手</div>
         <div style="margin-top:6px;">
@@ -619,10 +642,5 @@
   </div>
 
   <script src="main.js"></script>
-  <script src="vendor/ag-psd-abr.js"></script>
-  <script src="brush-abr.js"></script>
-  <script src="brush-shared.js"></script>
-  <script src="brushes.js"></script>
-  <script src="luts.js"></script>
 </body>
 </html>
